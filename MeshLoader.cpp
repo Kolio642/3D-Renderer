@@ -9,22 +9,31 @@
 #include <vector>
 #include <iostream>
 #include <string>
+#include <cmath>
+#include <limits>
+#include <algorithm>
+#include <unordered_map>
+
+#include <glm/glm.hpp>
 
 struct VertexKey
 {
     tinyobj::index_t idx;
     int material_id;
+    int nx, ny, nz; // Quantized fallback normal when OBJ lacks vn
 };
 
-// Custom Hasher for tinyobj::index_t as a map key
+// Custom Hasher for VertexKey as a map key
 struct VertexKeyHasher
 {
     size_t operator()(const VertexKey &key) const
     {
-        return (((size_t)key.idx.normal_index) ^
-                ((size_t)key.idx.texcoord_index << 1) ^
-                ((size_t)key.idx.vertex_index << 2)) ^
-                ((size_t)key.material_id << 3);
+        size_t h = ((size_t)key.idx.normal_index) ^
+                   ((size_t)key.idx.texcoord_index << 1) ^
+                   ((size_t)key.idx.vertex_index << 2) ^
+                   ((size_t)key.material_id << 3);
+        h ^= ((size_t)key.nx * 73856093u) ^ ((size_t)key.ny * 19349663u) ^ ((size_t)key.nz * 83492791u);
+        return h;
     }
 };
 
@@ -35,7 +44,8 @@ struct VertexKeyEqual
         return a.idx.vertex_index == b.idx.vertex_index &&
                a.idx.normal_index == b.idx.normal_index &&
                a.idx.texcoord_index == b.idx.texcoord_index &&
-               a.material_id == b.material_id;
+               a.material_id == b.material_id &&
+               a.nx == b.nx && a.ny == b.ny && a.nz == b.nz;
     }
 };
 
@@ -76,7 +86,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
 
     // Center and scale the model
     glm::vec3 minBounds(std::numeric_limits<float>::max());
-    glm::vec3 maxBounds(std::numeric_limits<float>::min());
+    glm::vec3 maxBounds(std::numeric_limits<float>::lowest());
 
     std::unordered_map<VertexKey, Uint32, VertexKeyHasher, VertexKeyEqual> uniqueVertices;
 
@@ -93,25 +103,62 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
             // Get the material ID for this face
             int material_id = shape.mesh.material_ids[f];
 
-            // Extract the diffuse color from the material (default to white)
+            // Extract diffuse and emissive colors from the material
             glm::vec3 matColor = glm::vec3(1.0f, 1.0f, 1.0f);
-            if (material_id >= 0 && material_id < materials.size())
+            glm::vec3 matEmission = glm::vec3(0.0f, 0.0f, 0.0f);
+            if (material_id >= 0 && material_id < static_cast<int>(materials.size()))
             {
-                if(materials[material_id].diffuse_texname.empty())
+                if (materials[material_id].diffuse_texname.empty())
                 {
                     matColor = glm::vec3(
-                    materials[material_id].diffuse[0],
-                    materials[material_id].diffuse[1],
-                    materials[material_id].diffuse[2]);
-                }   
+                        materials[material_id].diffuse[0],
+                        materials[material_id].diffuse[1],
+                        materials[material_id].diffuse[2]);
+                }
+                matEmission = glm::vec3(
+                    materials[material_id].emission[0],
+                    materials[material_id].emission[1],
+                    materials[material_id].emission[2]);
+            }
+
+            // Compute geometric face normal as fallback when the OBJ lacks vertex normals
+            glm::vec3 faceNormal(0.0f, 1.0f, 0.0f);
+            if (fv >= 3)
+            {
+                tinyobj::index_t i0 = shape.mesh.indices[index_offset + 0];
+                tinyobj::index_t i1 = shape.mesh.indices[index_offset + 1];
+                tinyobj::index_t i2 = shape.mesh.indices[index_offset + 2];
+                glm::vec3 p0(
+                    attrib.vertices[3 * i0.vertex_index + 0],
+                    attrib.vertices[3 * i0.vertex_index + 1],
+                    attrib.vertices[3 * i0.vertex_index + 2]);
+                glm::vec3 p1(
+                    attrib.vertices[3 * i1.vertex_index + 0],
+                    attrib.vertices[3 * i1.vertex_index + 1],
+                    attrib.vertices[3 * i1.vertex_index + 2]);
+                glm::vec3 p2(
+                    attrib.vertices[3 * i2.vertex_index + 0],
+                    attrib.vertices[3 * i2.vertex_index + 1],
+                    attrib.vertices[3 * i2.vertex_index + 2]);
+                glm::vec3 crossN = glm::cross(p1 - p0, p2 - p0);
+                float len = glm::length(crossN);
+                if (len > 1e-8f)
+                    faceNormal = crossN / len;
             }
 
             for (size_t v = 0; v < fv; v++)
             {
                 tinyobj::index_t idx = shape.mesh.indices[index_offset + v];
-                VertexKey key{idx, material_id};
+                int qnx = 0, qny = 0, qnz = 0;
+                if (idx.normal_index < 0)
+                {
+                    qnx = static_cast<int>(std::lround(faceNormal.x * 1000.0f));
+                    qny = static_cast<int>(std::lround(faceNormal.y * 1000.0f));
+                    qnz = static_cast<int>(std::lround(faceNormal.z * 1000.0f));
+                }
+                VertexKey key{idx, material_id, qnx, qny, qnz};
 
-                // If we haven't seen this vertex add it to the create one
+                // If we haven't seen this vertex, create and store it
                 if (uniqueVertices.count(key) == 0)
                 {
                     app::Vertex vertex{};
@@ -120,22 +167,26 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                         attrib.vertices[3 * idx.vertex_index + 1],
                         attrib.vertices[3 * idx.vertex_index + 2]};
 
-                    // Map normals to RGB colors
                     if (idx.normal_index >= 0)
                     {
                         vertex.normal = {
-                            (attrib.normals[3 * idx.normal_index + 0]),
-                            (attrib.normals[3 * idx.normal_index + 1]),
-                            (attrib.normals[3 * idx.normal_index + 2])};
+                            attrib.normals[3 * idx.normal_index + 0],
+                            attrib.normals[3 * idx.normal_index + 1],
+                            attrib.normals[3 * idx.normal_index + 2]};
+                    }
+                    else
+                    {
+                        vertex.normal = faceNormal;
                     }
 
                     vertex.color = matColor;
+                    vertex.emission = matEmission;
 
                     if (idx.texcoord_index >= 0)
                     {
                         vertex.uv = {
                             attrib.texcoords[2 * idx.texcoord_index + 0],
-                            1.0f - attrib.texcoords[2 * idx.texcoord_index + 1] // Flip the y to wotk with Metal/SDL_GPU
+                            1.0f - attrib.texcoords[2 * idx.texcoord_index + 1] // Flip the y to work with Metal/SDL_GPU
                         };
                     }
 

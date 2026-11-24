@@ -10,3 +10,6 @@ build/
 
 # If your executable is named something specific, add it here (e.g., main)
 main
+
+# Vendored libraries
+vendor/

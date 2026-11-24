@@ -10,10 +10,10 @@ namespace app
 {
     const int WIDTH = 1200;
     const int HEIGHT = 800;
-    const float CAMERA_DISTANCE = 4.0f;
-    const float CAMERA_HEIGHT = 1.5f;
+    const float CAMERA_DISTANCE = 3.6f;
+    const float CAMERA_HEIGHT = 0.0f;
     const float WORLD_SPIN_SPEED = 0.6f;
-    const float CAMERA_SPEED = 1.0f;
+    const float CAMERA_SPEED = 1.5f;
     const float MOUSE_SENSITIVITY = 0.1f;
 
     struct SubMesh
@@ -28,6 +28,7 @@ namespace app
         glm::vec3 position;
         glm::vec3 normal;
         glm::vec3 color;
+        glm::vec3 emission;
         glm::vec2 uv; // Uvs (Texture Coordinates)
     };
 
@@ -41,8 +42,10 @@ namespace app
     // Data for the Fragment Shader
     struct FragmentUniforms
     {
-        glm::vec4 lightDirection;
-        glm::vec4 lightColor;
+        glm::vec4 lightDirection; // xyz = direction (directional mode)
+        glm::vec4 lightPosition;  // xyz = position (point mode), w = 1 point / 0 directional
+        glm::vec4 lightColor;     // rgb = color, a = intensity
+        glm::vec4 lightParams;    // x = ambientStrength, y = toneMapAndGamma (0/1)
     };
     struct LoadedMesh
     {

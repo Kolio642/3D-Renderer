@@ -10,7 +10,9 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
-// Custom function to find equal hashes
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_sdlgpu3.h>
 
 RenderApp::~RenderApp()
 {
@@ -25,20 +27,62 @@ bool RenderApp::Initialize()
         return false;
     if (!CreatePipeline())
         return false;
+    if (!InitImGui())
+        return false;
 
-    // Set Light defaults
-    mainLight.lightDirection = glm::vec4(1.0f, -1.0f, 1.0f, 0.0f);
-    mainLight.lightColor = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
+    // Set Light defaults (ceiling point light inside the normalized Cornell Box)
+    mainLight.lightDirection = glm::vec4(0.3f, -1.0f, -0.5f, 0.0f);
+    mainLight.lightPosition = glm::vec4(0.0f, 0.85f, 0.0f, 1.0f); // w=1 -> point light
+    mainLight.lightColor = glm::vec4(1.0f, 0.95f, 0.88f, 2.2f);   // rgb + intensity
+    mainLight.lightParams = glm::vec4(0.20f, 0.0f, 0.0f, 0.0f);   // x=ambient, y=toneMap+gamma
 
+    return true;
+}
+
+bool RenderApp::InitImGui()
+{
+    // Create ImGui context
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // Use the dark theme
+    ImGui::StyleColorsDark();
+
+    // Initialize the SDL3 platform backend
+    if (!ImGui_ImplSDL3_InitForSDLGPU(ctx.GetWindow()))
+    {
+        std::cerr << "Failed to initialize ImGui SDL3 backend!\n";
+        return false;
+    }
+
+    // Initialize the SDL GPU renderer backend
+    ImGui_ImplSDLGPU3_InitInfo gpuInitInfo{};
+    gpuInitInfo.Device = ctx.GetDevice();
+    gpuInitInfo.ColorTargetFormat = SDL_GetGPUSwapchainTextureFormat(ctx.GetDevice(), ctx.GetWindow());
+    gpuInitInfo.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
+
+    if (!ImGui_ImplSDLGPU3_Init(&gpuInitInfo))
+    {
+        std::cerr << "Failed to initialize ImGui SDL GPU3 backend!\n";
+        return false;
+    }
+
+    imguiInitialized = true;
+    std::cout << "Dear ImGui initialized successfully.\n";
     return true;
 }
 
 bool RenderApp::CreateMesh()
 {
     // 1. Delegate loading OBJ, deduplicating vertices, and textures to MeshLoader
+    // Use the Cornell Box model for the first ray‑tracing demo
     app::LoadedMesh mesh = MeshLoader::LoadOBJ(
         ctx.GetDevice(),
-        "resources/dragon.obj");
+        "resources/CornellBox/CornellBox-Original.obj",
+        "resources/CornellBox/");
 
     if (mesh.vertices.empty())
     {
@@ -75,11 +119,12 @@ bool RenderApp::CreatePipeline()
     SDL_GPUVertexBufferDescription vertexBufferDesc[1] = {
         {0, sizeof(app::Vertex)}};
 
-    SDL_GPUVertexAttribute vertexAttributes[4] = {
+    SDL_GPUVertexAttribute vertexAttributes[5] = {
         {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(app::Vertex, position)},
         {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(app::Vertex, normal)},
         {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(app::Vertex, color)},
-        {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(app::Vertex, uv)}};
+        {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(app::Vertex, emission)},
+        {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(app::Vertex, uv)}};
 
     SDL_GPUColorTargetDescription colorTargetDesc[1]{};
     colorTargetDesc[0].format = SDL_GetGPUSwapchainTextureFormat(ctx.GetDevice(), ctx.GetWindow());
@@ -92,7 +137,7 @@ bool RenderApp::CreatePipeline()
 
     pipelineInfo.vertex_input_state.num_vertex_buffers = 1;
     pipelineInfo.vertex_input_state.vertex_buffer_descriptions = vertexBufferDesc;
-    pipelineInfo.vertex_input_state.num_vertex_attributes = 4;
+    pipelineInfo.vertex_input_state.num_vertex_attributes = 5;
     pipelineInfo.vertex_input_state.vertex_attributes = vertexAttributes;
 
     pipelineInfo.target_info.num_color_targets = 1;
@@ -134,8 +179,19 @@ void RenderApp::Run()
         float deltaTime = (currentTime - lastFrameTime) / 1000.0f;
         lastFrameTime = currentTime;
 
+        // FPS counter
+        frameCount++;
+        fpsUpdateTimer += deltaTime;
+        if (fpsUpdateTimer >= 0.5f)
+        {
+            fps = frameCount / fpsUpdateTimer;
+            frameCount = 0;
+            fpsUpdateTimer = 0.0f;
+        }
+
         HandleEvents(running);
-        camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
+        if (!imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
+            camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
         RenderFrame();
     }
 }
@@ -145,6 +201,10 @@ void RenderApp::HandleEvents(bool &running)
     SDL_Event event;
     while (SDL_PollEvent(&event))
     {
+        // Let ImGui process events first
+        if (imguiInitialized)
+            ImGui_ImplSDL3_ProcessEvent(&event);
+
         if (event.type == SDL_EVENT_QUIT)
         {
             running = false;
@@ -156,7 +216,8 @@ void RenderApp::HandleEvents(bool &running)
         }
         else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
         {
-            if (!mouseCaptured)
+            // Only capture mouse if ImGui doesn't want it
+            if (!mouseCaptured && !ImGui::GetIO().WantCaptureMouse)
             {
                 mouseCaptured = true;
                 SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), true);
@@ -167,6 +228,74 @@ void RenderApp::HandleEvents(bool &running)
             camera.ProcessMouseMovement(event.motion.xrel, event.motion.yrel);
         }
     }
+}
+
+void RenderApp::DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture)
+{
+    // Start the ImGui frame
+    ImGui_ImplSDLGPU3_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    ImGui::NewFrame();
+
+    // ── Renderer Controls Panel ──
+    ImGui::Begin("Renderer Controls");
+
+    ImGui::Text("FPS: %.1f", fps);
+    ImGui::Separator();
+
+    // Mode selector (placeholder — will be functional in Phase 2)
+    static int currentMode = 0;
+    ImGui::Text("Render Mode:");
+    ImGui::RadioButton("Rasterization", &currentMode, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Ray Tracing", &currentMode, 1);
+
+    ImGui::Separator();
+
+    // Light controls
+    bool isPointLight = mainLight.lightPosition.w > 0.5f;
+    if (ImGui::Checkbox("Point Light", &isPointLight))
+        mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
+
+    if (isPointLight)
+        ImGui::SliderFloat3("Light Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
+    else
+        ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
+
+    ImGui::ColorEdit3("Light Colour", &mainLight.lightColor.x);
+    ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
+    ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
+
+    bool toneMap = mainLight.lightParams.y > 0.5f;
+    if (ImGui::Checkbox("Tone Map + Gamma", &toneMap))
+        mainLight.lightParams.y = toneMap ? 1.0f : 0.0f;
+
+    ImGui::Separator();
+
+    // Camera info
+    glm::vec3 camPos = camera.position;
+    ImGui::Text("Camera Position: (%.2f, %.2f, %.2f)", camPos.x, camPos.y, camPos.z);
+    if (ImGui::Button("Reset Camera"))
+        camera = Camera(glm::vec3(0.0f, app::CAMERA_HEIGHT, app::CAMERA_DISTANCE));
+
+    ImGui::End();
+
+    // Finalise ImGui rendering
+    ImGui::Render();
+    ImDrawData* drawData = ImGui::GetDrawData();
+
+    // MANDATORY: Prepare draw data before the render pass
+    ImGui_ImplSDLGPU3_PrepareDrawData(drawData, cmdBuf);
+
+    // Create a render pass that LOADs (not clears) the existing scene
+    SDL_GPUColorTargetInfo imguiColorTarget{};
+    imguiColorTarget.texture = swapchainTexture;
+    imguiColorTarget.load_op = SDL_GPU_LOADOP_LOAD;    // Composite on top of the 3D scene
+    imguiColorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* imguiPass = SDL_BeginGPURenderPass(cmdBuf, &imguiColorTarget, 1, nullptr);
+    ImGui_ImplSDLGPU3_RenderDrawData(drawData, cmdBuf, imguiPass);
+    SDL_EndGPURenderPass(imguiPass);
 }
 
 void RenderApp::UpdateDepthTexture(Uint32 width, Uint32 height)
@@ -270,6 +399,10 @@ void RenderApp::RenderFrame()
         }
 
         SDL_EndGPURenderPass(renderPass);
+
+        // ── ImGui pass (renders on top of 3D scene) ──
+        if (imguiInitialized)
+            DrawImGui(cmdBuf, swapchainTexture);
     }
 
     SDL_SubmitGPUCommandBuffer(cmdBuf);
@@ -277,6 +410,19 @@ void RenderApp::RenderFrame()
 
 void RenderApp::Cleanup()
 {
+    // Wait for all GPU work to finish before releasing resources
+    if (ctx.GetDevice())
+        SDL_WaitForGPUIdle(ctx.GetDevice());
+
+    // Shutdown ImGui
+    if (imguiInitialized)
+    {
+        ImGui_ImplSDLGPU3_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        imguiInitialized = false;
+    }
+
     if (sampler)
         SDL_ReleaseGPUSampler(ctx.GetDevice(), sampler);
     if (depthTexture)

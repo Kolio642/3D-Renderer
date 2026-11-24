@@ -32,12 +32,16 @@ private:
     bool mouseCaptured = false;
     Uint64 lastFrameTime = 0;
 
-    // Lifestyle phases
+    // Lifecycle phases
     bool CreateMesh();
     bool CreatePipeline();
+    bool InitImGui();
     void RenderFrame();
     void HandleEvents(bool &running);
     void Cleanup();
+
+    // ImGui drawing (called inside RenderFrame)
+    void DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture);
 
     // Helpers
     void UpdateDepthTexture(Uint32 width, Uint32 height);
@@ -61,4 +65,12 @@ private:
     SDL_GPUTexture *depthTexture = nullptr;
     Uint32 currentDepthWidth = 0;
     Uint32 currentDepthHeight = 0;
+
+    // ImGui state
+    bool imguiInitialized = false;
+
+    // FPS tracking
+    float fps = 0.0f;
+    float fpsUpdateTimer = 0.0f;
+    int   frameCount = 0;
 };

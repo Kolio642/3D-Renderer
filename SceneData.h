@@ -10,6 +10,7 @@ class SceneData
 {
 public:
     void UploadMesh(SDL_GPUDevice* gpu, const app::LoadedMesh& mesh);
+    void Clear();
     ~SceneData();
 
     // Acessories for the render loop
@@ -19,6 +20,9 @@ public:
     SDL_GPUTexture* GetTexture(int materialId) const;
     SDL_GPUTexture* GetFallBackTexture() const;
 
+    const std::vector<app::RTTriangle>& GetTriangles() const;
+    const std::vector<app::RTMaterial>& GetMaterials() const;
+
 private:
     SDL_GPUDevice* gpu = nullptr; // Non-owning to differentiate for cleanup
     SDL_GPUBuffer* vertexBuffer = nullptr;
@@ -26,4 +30,7 @@ private:
     std::vector <app::SubMesh> subMeshes;
     std::vector <SDL_GPUTexture *> textures;
     SDL_GPUTexture* fallBackTexture = nullptr;
+
+    std::vector<app::RTTriangle> rtTriangles;
+    std::vector<app::RTMaterial> rtMaterials;
 };

@@ -1,7 +1,10 @@
 #include "RenderApp.h"
 
+#include <filesystem>
+#include <algorithm>
 #include <iostream>
 #include <cstring>
+#include <fstream>
 #include <cmath>
 
 #include <glm/glm.hpp>
@@ -23,18 +26,38 @@ bool RenderApp::Initialize()
 {
     if (!ctx.Initialize("3D Renderer", app::WIDTH, app::HEIGHT))
         return false;
-    if (!CreateMesh())
+
+    mainLight.lightDirection = glm::vec4(0.3f, -1.0f, -0.5f, 0.0f);
+    mainLight.lightParams = glm::vec4(0.20f, 0.0f, 0.0f, 0.0f);
+
+    DiscoverScenes();
+    if (availableScenes.empty())
+    {
+        std::cerr << "No .obj scenes found in resources/\n";
+        return false;
+    }
+
+    int startIndex = 0;
+    std::ifstream in("last_scene.txt");
+    std::string savedScene;
+    if (in && std::getline(in, savedScene))
+    {
+        for (int i = 0; i < static_cast<int>(availableScenes.size()); i++)
+        {
+            if (availableScenes[i].displayName == savedScene)
+            {
+                startIndex = i;
+                break;
+            }
+        }
+    }
+
+    if(!LoadScene(startIndex))
         return false;
     if (!CreatePipeline())
         return false;
     if (!InitImGui())
         return false;
-
-    // Set Light defaults (ceiling point light inside the normalized Cornell Box)
-    mainLight.lightDirection = glm::vec4(0.3f, -1.0f, -0.5f, 0.0f);
-    mainLight.lightPosition = glm::vec4(0.0f, 0.85f, 0.0f, 1.0f); // w=1 -> point light
-    mainLight.lightColor = glm::vec4(1.0f, 0.95f, 0.88f, 2.2f);   // rgb + intensity
-    mainLight.lightParams = glm::vec4(0.20f, 0.0f, 0.0f, 0.0f);   // x=ambient, y=toneMap+gamma
 
     return true;
 }
@@ -75,23 +98,101 @@ bool RenderApp::InitImGui()
     return true;
 }
 
-bool RenderApp::CreateMesh()
+void RenderApp::DiscoverScenes()
 {
-    // 1. Delegate loading OBJ, deduplicating vertices, and textures to MeshLoader
-    // Use the Cornell Box model for the first ray‑tracing demo
-    app::LoadedMesh mesh = MeshLoader::LoadOBJ(
-        ctx.GetDevice(),
-        "resources/CornellBox/CornellBox-Original.obj",
-        "resources/CornellBox/");
+    namespace fs = std::filesystem;
+    availableScenes.clear();
 
-    if (mesh.vertices.empty())
+    if(!fs::exists("resources"))
+        return;
+    
+    for(const auto &entry : fs::recursive_directory_iterator("resources"))
     {
-        std::cerr << "Failed to load mesh or mesh has no vertices!\n";
+        if(!entry.is_regular_file() || entry.path().extension() != ".obj")
+            continue;
+        
+            app::SceneEntry sceneEntry{};
+            sceneEntry.objPath = entry.path().generic_string();
+            fs::path parent = entry.path().parent_path();
+            sceneEntry.mtlDir = parent.empty() ? "" : (parent.generic_string() + "/");
+            sceneEntry.displayName = fs::relative(entry.path(), "resources").generic_string();
+            availableScenes.push_back(sceneEntry);
+    }
+
+    // Sort Scenes by displayName
+    std::sort(availableScenes.begin(), availableScenes.end(),
+              [](const app::SceneEntry &a, const app::SceneEntry &b)
+              { return a.displayName < b.displayName;});
+}
+
+bool RenderApp::LoadScene(int index)
+{
+    if(index < 0 || index >= static_cast<int>(availableScenes.size()))
+        return false;
+
+    const app::SceneEntry & entry = availableScenes[index];
+    app::LoadedMesh mesh = MeshLoader::LoadOBJ(ctx.GetDevice(), entry.objPath, entry.mtlDir);
+
+    if(mesh.vertices.empty())
+    {
+        std::cerr << "Failed to load mesh or mesh has no vertices" << entry.objPath << '\n';
         return false;
     }
 
-    scene.UploadMesh(ctx.GetDevice(), mesh);
+    scene.UploadMesh(ctx.GetDevice(), std::move(mesh));
+    currentSceneIndex = index;
+    SeedLightFromScene();
+
+    std::ofstream out("last_scene.txt");
+    if(out)
+        out << entry.displayName << '\n';
+
     return true;
+}
+
+void RenderApp::SeedLightFromScene()
+{
+    pointLights.clear();
+
+    const auto &tris = scene.GetTriangles();
+    const auto &mats = scene.GetMaterials();
+
+    glm::vec3 sumPos(0.0f);
+    glm::vec3 sumNormal(0.0f);
+    glm::vec3 sumEmission(0.0f);
+    int emissiveCount = 0;
+
+    for(const auto &tri : tris)
+    {
+        if(tri.materialIndex < 0 || tri.materialIndex >= static_cast<int>(mats.size()))
+            continue;
+
+        const auto&mat = mats[tri.materialIndex];
+        if(mat.type == app::EMISSIVE)
+        {
+            sumPos += (tri.v0 + tri.v1 + tri.v2) / 3.0f;
+            sumNormal += tri.faceNormal;
+            sumEmission += mat.emission;
+            emissiveCount++;
+        }
+    }
+
+    if(emissiveCount > 0)
+    {
+        glm::vec3 avgPos = sumPos / static_cast<float>(emissiveCount);
+        glm:: vec3 avgNorms = glm::length(sumNormal) > 1e-6f ? glm::normalize(sumNormal) : glm::vec3(0.0f, -1.0f, 0.0f);
+        glm::vec3 avgEmit = sumEmission / static_cast<float>(emissiveCount);
+        float peak = std::max({avgEmit.r, avgEmit.g, avgEmit.b, 1e-4f});
+
+        pointLights.push_back({avgPos + avgNorms * 0.12f, avgEmit / peak, 2.2f});
+    }
+    else
+    {
+        pointLights.push_back({glm::vec3(0.0f, 1.2f, 1.8f), glm::vec3(1.0f, 0.98f, 0.95f), 2.5f});
+    }
+
+    mainLight.lightPosition = glm::vec4(pointLights[0].position,1.0f);
+    mainLight.lightColor = glm::vec4(pointLights[0].color, pointLights[0].intensity);
 }
 
 bool RenderApp::CreatePipeline()
@@ -189,6 +290,12 @@ void RenderApp::Run()
             fpsUpdateTimer = 0.0f;
         }
 
+        if(pendingSceneIndex >= 0 && pendingSceneIndex != currentSceneIndex)
+        {
+            LoadScene(pendingSceneIndex);
+            pendingSceneIndex = -1;
+        }
+    
         HandleEvents(running);
         if (!imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
@@ -230,7 +337,7 @@ void RenderApp::HandleEvents(bool &running)
     }
 }
 
-void RenderApp::DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture)
+void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture)
 {
     // Start the ImGui frame
     ImGui_ImplSDLGPU3_NewFrame();
@@ -242,6 +349,25 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchai
 
     ImGui::Text("FPS: %.1f", fps);
     ImGui::Separator();
+
+    if(!availableScenes.empty() && currentSceneIndex >= 0)
+    {
+        const char *preview = availableScenes[currentSceneIndex].displayName.c_str();
+        if(ImGui::BeginCombo("Scene", preview))
+        {
+            for(int i = 0; i < static_cast<int>(availableScenes.size()); i++)
+            {
+                bool selected = (i == currentSceneIndex);
+                if(ImGui::Selectable(availableScenes[i].displayName.c_str(), selected))
+                    pendingSceneIndex = i;
+                if(selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Text("Triangles: %zu | Materials: %zu", scene.GetTriangles().size(), scene.GetMaterials().size());
+    }
+
 
     // Mode selector (placeholder — will be functional in Phase 2)
     static int currentMode = 0;
@@ -282,7 +408,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchai
 
     // Finalise ImGui rendering
     ImGui::Render();
-    ImDrawData* drawData = ImGui::GetDrawData();
+    ImDrawData *drawData = ImGui::GetDrawData();
 
     // MANDATORY: Prepare draw data before the render pass
     ImGui_ImplSDLGPU3_PrepareDrawData(drawData, cmdBuf);
@@ -290,10 +416,10 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchai
     // Create a render pass that LOADs (not clears) the existing scene
     SDL_GPUColorTargetInfo imguiColorTarget{};
     imguiColorTarget.texture = swapchainTexture;
-    imguiColorTarget.load_op = SDL_GPU_LOADOP_LOAD;    // Composite on top of the 3D scene
+    imguiColorTarget.load_op = SDL_GPU_LOADOP_LOAD; // Composite on top of the 3D scene
     imguiColorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
-    SDL_GPURenderPass* imguiPass = SDL_BeginGPURenderPass(cmdBuf, &imguiColorTarget, 1, nullptr);
+    SDL_GPURenderPass *imguiPass = SDL_BeginGPURenderPass(cmdBuf, &imguiColorTarget, 1, nullptr);
     ImGui_ImplSDLGPU3_RenderDrawData(drawData, cmdBuf, imguiPass);
     SDL_EndGPURenderPass(imguiPass);
 }

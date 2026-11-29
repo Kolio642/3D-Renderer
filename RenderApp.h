@@ -33,7 +33,9 @@ private:
     Uint64 lastFrameTime = 0;
 
     // Lifecycle phases
-    bool CreateMesh();
+    void DiscoverScenes();
+    bool LoadScene(int index);
+    void SeedLightFromScene();
     bool CreatePipeline();
     bool InitImGui();
     void RenderFrame();
@@ -58,6 +60,10 @@ private:
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
 
     SceneData scene;
+    std::vector<app::SceneEntry> availableScenes;
+    int currentSceneIndex = -1;
+    int pendingSceneIndex = -1;
+    std::vector<app::PointLight> pointLights;
 
     SDL_GPUSampler* sampler = nullptr;               // Tells the GPU how to read the pixels   
 

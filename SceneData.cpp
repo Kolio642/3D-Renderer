@@ -3,10 +3,18 @@
 #include "SceneData.h"
 
 #include <vector>
+#include <cstring>
+
+#include <glm/glm.hpp>
 
 void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
 {
+    Clear();
     this->gpu = gpu;
+
+    if(!gpu || mesh.indices.empty())
+        return;
+
     // 1. Create the FallBackTexture
 
     SDL_GPUTextureCreateInfo fallbackInfo{};
@@ -46,9 +54,37 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
     SDL_SubmitGPUCommandBuffer(fallbackCmd);
     SDL_ReleaseGPUTransferBuffer(gpu, fallbackTransfer);
     
-    // 2. Keep ownership of submeshes and textures for rendering
+    // 2. Keep ownership of submeshes, textures and CPU ray-tracing data
     subMeshes = std::move(mesh.subMeshes);
     textures = std::move(mesh.textures);
+    rtMaterials = std::move(mesh.materials);
+
+    rtTriangles.clear();
+    rtTriangles.reserve(mesh.indices.size() / 3);
+    for(const auto &sub : subMeshes)
+    {
+        for(Uint32 i = 0; i + 2 < sub.indexCount; i += 3)
+        {
+            const auto &v0 = mesh.vertices[mesh.indices[sub.indexOffset + i + 0]];
+            const auto &v1 = mesh.vertices[mesh.indices[sub.indexOffset + i + 1]];
+            const auto &v2 = mesh.vertices[mesh.indices[sub.indexOffset + i + 2]];
+
+            app::RTTriangle tri{};
+            tri.v0 = v0.position;
+            tri.v1 = v1.position;
+            tri.v2 = v2.position;
+            tri.n0 = v0.normal;
+            tri.n1 = v1.normal;
+            tri.n2 = v2.normal;
+
+            glm::vec3 crossN = glm::cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+            float len = glm::length(crossN);
+            tri.faceNormal = (len > 1e-8f) ? (crossN / len) : glm::vec3(0.0f, 1.0f, 0.0f);
+            tri.materialIndex = sub.materialId;
+
+            rtTriangles.push_back(tri);
+        }
+    }
 
     // 3. Vertex Buffer setup
     uint32_t vertexCount = static_cast<uint32_t>(mesh.vertices.size());
@@ -97,26 +133,46 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
     SDL_ReleaseGPUTransferBuffer(gpu, indicesTransferBuffer);
 }
 
-SceneData::~SceneData()
+void SceneData::Clear()
 {
-    if (!gpu)
+    if(!gpu)
         return;
 
-    if (gpu)
-        SDL_WaitForGPUIdle(gpu);
+    SDL_WaitForGPUIdle(gpu);
 
-    for (SDL_GPUTexture *tex : textures)
-        if (tex != nullptr)
+    for(SDL_GPUTexture *tex : textures)
+    {
+        if(tex != nullptr)
             SDL_ReleaseGPUTexture(gpu, tex);
+    }
     textures.clear();
 
-    if (fallBackTexture)
+    if(fallBackTexture)
+    {
         SDL_ReleaseGPUTexture(gpu, fallBackTexture);
+        fallBackTexture = nullptr;
+    }
 
-    if (vertexBuffer)
+    if(vertexBuffer)
+    {
         SDL_ReleaseGPUBuffer(gpu, vertexBuffer);
-    if (indexBuffer)
+        vertexBuffer = nullptr;
+    }
+    
+    if(indexBuffer)
+    {
         SDL_ReleaseGPUBuffer(gpu, indexBuffer);
+        indexBuffer = nullptr;
+    }
+
+    subMeshes.clear();
+    rtTriangles.clear();
+    rtMaterials.clear();
+}
+
+SceneData::~SceneData()
+{
+    Clear();
 }
 
 SDL_GPUBuffer *SceneData::GetVertexBuffer() const
@@ -145,4 +201,14 @@ SDL_GPUTexture *SceneData::GetTexture(int materialId) const
 SDL_GPUTexture *SceneData::GetFallBackTexture() const
 {
     return fallBackTexture;
+}
+
+const std::vector<app::RTTriangle>& SceneData::GetTriangles() const
+{
+    return rtTriangles;
+}
+
+const std::vector<app::RTMaterial>& SceneData::GetMaterials() const
+{
+    return rtMaterials;
 }

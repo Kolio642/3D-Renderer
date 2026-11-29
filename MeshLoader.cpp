@@ -63,20 +63,53 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     if (!tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, objPath.c_str(), mtlDir.c_str()))
     {
         std::cerr << "Failed to load OBJ " << warn << err << '\n';
+        return result;
     }
 
     result.textures.resize(materials.size(), nullptr);
+    result.materials.reserve(materials.size());
     for (size_t i = 0; i < materials.size(); i++)
     {
-        if (!materials[i].diffuse_texname.empty())
+        const auto& m = materials[i];
+        if (!m.diffuse_texname.empty())
         {
-            std::string texPath = mtlDir + materials[i].diffuse_texname;
+            std::string texPath = mtlDir + m.diffuse_texname;
             result.textures[i] = LoadTexture(gpu, texPath);
             if (result.textures[i] != nullptr)
             {
                 std::cout << "Loaded texture: " << texPath << '\n';
             }
         }
+
+        app::RTMaterial rtMat{};
+        rtMat.name = m.name.empty() ? ("Material_" + std::to_string(i)) : m.name;
+        rtMat.emission = glm::vec3({m.emission[0], m.emission[1], m.emission[2]});
+        rtMat.roughness = 1.0f;
+
+        float maxEmission = std::max({rtMat.emission.r, rtMat.emission.g, rtMat.emission.b});
+        float maxSpec = std::max({m.specular[0], m.specular[1], m.specular[2]});
+        glm::vec3 kd(m.diffuse[0], m.diffuse[1], m.diffuse[2]);
+
+        if(maxEmission > 0.0f)
+        {
+            rtMat.type = app::EMISSIVE;
+            rtMat.albedo = kd;
+        }
+        else if(m.illum == 5 || (maxSpec > 0.5f && m.shininess >= 100.0f))
+        {
+            rtMat.type = app::MIRROR;
+            rtMat.albedo = glm::vec3(m.specular[0], m.specular[1], m.specular[2]);
+            rtMat.roughness = glm::clamp(1.0f - m.shininess / 1000.0f, 0.0f, 1.0f);
+        }
+        else
+        {
+            rtMat.type = app::DIFFUSE;
+            if(!m.diffuse_texname.empty() && glm::length(kd) < 1e-4f)
+                kd = glm::vec3(1.0f);
+            rtMat.albedo = kd;
+        }
+
+        result.materials.push_back(rtMat);
     }
 
     std::vector<app::Vertex> vertices;
@@ -90,6 +123,8 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
 
     std::unordered_map<VertexKey, Uint32, VertexKeyHasher, VertexKeyEqual> uniqueVertices;
 
+    int defaultMaterialId = -1;
+
     for (const auto &shape : shapes)
     {
         size_t index_offset = 0;
@@ -102,6 +137,22 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
 
             // Get the material ID for this face
             int material_id = shape.mesh.material_ids[f];
+
+            if(material_id <0 || material_id >= static_cast<int>(materials.size()))
+            {
+                if(defaultMaterialId == -1)
+                {
+                    defaultMaterialId = static_cast<int>(result.materials.size());
+                    app::RTMaterial fallback{};
+                    fallback.name = "Default";
+                    fallback.albedo = glm::vec3(0.8f, 0.8f, 0.8f);
+                    fallback.emission = glm::vec3(0.0f);
+                    fallback.roughness = 1.0f;
+                    fallback.type = app::DIFFUSE;
+                    result.materials.push_back(fallback);
+                    result.textures.push_back(nullptr);
+                }
+            }
 
             // Extract diffuse and emissive colors from the material
             glm::vec3 matColor = glm::vec3(1.0f, 1.0f, 1.0f);
@@ -221,6 +272,9 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     }
 
     // Normalize the model
+    if(vertices.empty())
+        return result;
+
     glm::vec3 center = (minBounds + maxBounds) * 0.5f;
     glm::vec3 extents = maxBounds - minBounds;
     float maxExtent = std::max({extents.x, extents.y, extents.z});

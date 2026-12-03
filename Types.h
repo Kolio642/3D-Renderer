@@ -66,6 +66,12 @@ namespace app
         EMISSIVE = 2
     };
 
+    enum RenderMode
+    {
+        RASTERIZATION = 0,
+        RAY_TRACING = 1
+    };
+
     struct RTMaterial
     {
         std::string name;

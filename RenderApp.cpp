@@ -5,7 +5,6 @@
 #include <iostream>
 #include <cstring>
 #include <fstream>
-#include <cmath>
 
 #include <glm/glm.hpp>
 #include <glm/vec3.hpp>
@@ -20,6 +19,63 @@
 RenderApp::~RenderApp()
 {
     Cleanup();
+}
+
+void RenderApp::StopBVHBuild()
+{
+    bvhCancel = true;
+    if(bvhBuildThread.joinable())
+        bvhBuildThread.join();
+    
+        bvhBuilding = false;
+        bvhReady = false;
+        bvhCancel = false;
+        bvhProgress = 0.0f;
+}
+
+void RenderApp::StartBVHBuild()
+{
+    StopBVHBuild();
+    rtBuffersUploaded = false;
+    bvhBuilding = true;
+
+    bvhBuildThread = std::thread([this](){
+
+        // Read-only access to scene.GetTriangles()
+        const auto &tris = scene.GetTriangles();
+        const size_t total = tris.size();
+
+        // BVH implementation
+
+        for(size_t i = 0; i < total; i++)
+        {
+            if(bvhCancel)
+                return;
+            
+            // Update progress periodically
+            if(i % 1024 == 0 || i + 1 == total)
+                bvhProgress = total > 0 ? static_cast<float>(i + 1) / static_cast<float>(total) : 1.0f;
+        }
+
+        if(!bvhCancel)
+        {
+            bvhProgress = 1.0f;
+            bvhReady = true;
+        }
+
+        bvhBuilding = false;
+    });
+}
+
+void RenderApp::UploadRTResources()
+{
+    // To do
+}
+
+void RenderApp::ReleaseRTResources()
+{
+    // To do
+    rtBuffersUploaded = false;
 }
 
 bool RenderApp::Initialize()
@@ -138,10 +194,17 @@ bool RenderApp::LoadScene(int index)
         std::cerr << "Failed to load mesh or mesh has no vertices" << entry.objPath << '\n';
         return false;
     }
+    
+    StopBVHBuild();
+    SDL_WaitForGPUIdle(ctx.GetDevice());
+    ReleaseRTResources();
+    currentMode = app::RASTERIZATION;
 
     scene.UploadMesh(ctx.GetDevice(), std::move(mesh));
     currentSceneIndex = index;
     SeedLightFromScene();
+
+    StartBVHBuild();
 
     std::ofstream out("last_scene.txt");
     if(out)
@@ -295,6 +358,21 @@ void RenderApp::Run()
             LoadScene(pendingSceneIndex);
             pendingSceneIndex = -1;
         }
+
+        if(bvhReady && !rtBuffersUploaded)
+        {
+            if(bvhBuildThread.joinable())
+                bvhBuildThread.join();
+            
+            bvhBuilding = false;
+            UploadRTResources();
+            rtBuffersUploaded = true;
+        }
+
+        if(wantsRayTracing && rtBuffersUploaded)
+            currentMode = app::RAY_TRACING;
+        else
+            currentMode = app::RASTERIZATION;
     
         HandleEvents(running);
         if (!imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
@@ -369,12 +447,19 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     }
 
 
-    // Mode selector (placeholder — will be functional in Phase 2)
-    static int currentMode = 0;
+    // Mode selector
+    int modeChoice = wantsRayTracing ? 1 : 0;
     ImGui::Text("Render Mode:");
-    ImGui::RadioButton("Rasterization", &currentMode, 0);
+    if (ImGui::RadioButton("Rasterization", &modeChoice, 0))
+        wantsRayTracing = false;
     ImGui::SameLine();
-    ImGui::RadioButton("Ray Tracing", &currentMode, 1);
+    if (ImGui::RadioButton("Ray Tracing", &modeChoice, 1))
+        wantsRayTracing = true;
+
+    if (bvhBuilding)
+        ImGui::ProgressBar(bvhProgress.load(), ImVec2(-1.0f, 0.0f), "Building BVH...");
+    else if (rtBuffersUploaded)
+        ImGui::Text("BVH: Ready");
 
     ImGui::Separator();
 
@@ -448,6 +533,81 @@ void RenderApp::UpdateDepthTexture(Uint32 width, Uint32 height)
     }
 }
 
+void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height)
+{
+    // Phase 2 stub: clear to dark teal for verifying mode switch
+    SDL_GPUColorTargetInfo colorTargetInfo{};
+    colorTargetInfo.texture = swapchainTexture;
+    colorTargetInfo.clear_color = SDL_FColor{0.05f, 0.14f, 0.18f, 1.0f};
+    colorTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTargetInfo.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass *clearPass = SDL_BeginGPURenderPass(cmdBuf, &colorTargetInfo, 1, nullptr);
+    SDL_EndGPURenderPass(clearPass);
+}
+
+void RenderApp::RenderRasterFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height)
+{
+    UpdateDepthTexture(width, height);
+
+    float aspect = height > 0 ? (float)width / (float)height : 1.0f;
+
+    // Math behind MVP Matrix
+    glm::mat4 proj = camera.GetProjectionMatrix(aspect);
+    glm::mat4 view = camera.GetViewMatrix();
+    glm::mat4 world = glm::mat4(1.0f);
+    glm::mat4 mvp = proj * view * world;
+
+    SDL_GPUColorTargetInfo colorTargetInfo{};
+    colorTargetInfo.texture = swapchainTexture;
+    colorTargetInfo.clear_color = SDL_FColor{0.1f, 0.1f, 0.1f, 1.0f};
+    colorTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTargetInfo.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPUDepthStencilTargetInfo depthTargetInfo{};
+    depthTargetInfo.texture = depthTexture;
+    depthTargetInfo.clear_depth = 1.0f;
+    depthTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
+    depthTargetInfo.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    depthTargetInfo.cycle = true;
+    depthTargetInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depthTargetInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass *renderPass = SDL_BeginGPURenderPass(cmdBuf, &colorTargetInfo, 1, &depthTargetInfo);
+    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+
+    // Bind the vertexBuffer
+    SDL_GPUBufferBinding vertexBinding{scene.GetVertexBuffer(), 0};
+    SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
+
+    // Bind the indexBuffer
+    SDL_GPUBufferBinding indexBinding{scene.GetIndexBuffer(), 0};
+    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+    app::VertexUniforms vertData{};
+    vertData.mvp = mvp;
+    vertData.model = world;
+
+    SDL_PushGPUVertexUniformData(cmdBuf, 0, &vertData, sizeof(app::VertexUniforms));
+    SDL_PushGPUFragmentUniformData(cmdBuf, 0, &mainLight, sizeof(app::FragmentUniforms));
+
+    for (const auto &sub : scene.GetSubMeshes())
+    {
+        SDL_GPUTexture *texToBind = scene.GetTexture(sub.materialId);
+
+        SDL_GPUTextureSamplerBinding texBinding{};
+        texBinding.texture = texToBind;
+        texBinding.sampler = sampler;
+
+        SDL_BindGPUFragmentSamplers(renderPass, 0, &texBinding, 1);
+
+        // Draw only the indices belonging to this material
+        SDL_DrawGPUIndexedPrimitives(renderPass, sub.indexCount, 1, sub.indexOffset, 0, 0);
+    }
+
+    SDL_EndGPURenderPass(renderPass);
+}
+
 void RenderApp::RenderFrame()
 {
     SDL_GPUCommandBuffer *cmdBuf = SDL_AcquireGPUCommandBuffer(ctx.GetDevice());
@@ -459,72 +619,16 @@ void RenderApp::RenderFrame()
 
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmdBuf, ctx.GetWindow(), &swapchainTexture, &swapchainWidth, &swapchainHeight))
     {
-
         SDL_SubmitGPUCommandBuffer(cmdBuf);
         return;
     }
 
     if (swapchainTexture != nullptr)
     {
-        UpdateDepthTexture(swapchainWidth, swapchainHeight);
-
-        float time = SDL_GetTicks() / 1000.0f;
-        float aspect = swapchainHeight > 0 ? (float)swapchainWidth / (float)swapchainHeight : 1.0f;
-
-        // Math behind MVP Matrix
-        glm::mat4 proj = camera.GetProjectionMatrix(aspect);
-        glm::mat4 view = camera.GetViewMatrix();
-        glm::mat4 world = glm::mat4(1.0f);
-        glm::mat4 mvp = proj * view * world;
-
-        SDL_GPUColorTargetInfo colorTargetInfo{};
-        colorTargetInfo.texture = swapchainTexture;
-        colorTargetInfo.clear_color = SDL_FColor{0.1f, 0.1f, 0.1f, 1.0f};
-        colorTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
-        colorTargetInfo.store_op = SDL_GPU_STOREOP_STORE;
-
-        SDL_GPUDepthStencilTargetInfo depthTargetInfo{};
-        depthTargetInfo.texture = depthTexture;
-        depthTargetInfo.clear_depth = 1.0f;
-        depthTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
-        depthTargetInfo.store_op = SDL_GPU_STOREOP_DONT_CARE;
-        depthTargetInfo.cycle = true;
-        depthTargetInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-        depthTargetInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-
-        SDL_GPURenderPass *renderPass = SDL_BeginGPURenderPass(cmdBuf, &colorTargetInfo, 1, &depthTargetInfo);
-        SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-
-        // Bind the vertexBuffer
-        SDL_GPUBufferBinding vertexBinding{scene.GetVertexBuffer(), 0};
-        SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
-
-        // Bind the indexBuffer
-        SDL_GPUBufferBinding indexBinding{scene.GetIndexBuffer(), 0};
-        SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-
-        app::VertexUniforms vertData{};
-        vertData.mvp = mvp;
-        vertData.model = world;
-
-        SDL_PushGPUVertexUniformData(cmdBuf, 0, &vertData, sizeof(app::VertexUniforms));
-        SDL_PushGPUFragmentUniformData(cmdBuf, 0, &mainLight, sizeof(app::FragmentUniforms));
-
-        for (const auto &sub : scene.GetSubMeshes())
-        {
-            SDL_GPUTexture *texToBind = scene.GetTexture(sub.materialId);
-
-            SDL_GPUTextureSamplerBinding texBinding{};
-            texBinding.texture = texToBind;
-            texBinding.sampler = sampler;
-
-            SDL_BindGPUFragmentSamplers(renderPass, 0, &texBinding, 1);
-
-            // Draw only the indices belonging to this material
-            SDL_DrawGPUIndexedPrimitives(renderPass, sub.indexCount, 1, sub.indexOffset, 0, 0);
-        }
-
-        SDL_EndGPURenderPass(renderPass);
+        if (currentMode == app::RAY_TRACING)
+            RenderRayTraceFrame(cmdBuf, swapchainTexture, swapchainWidth, swapchainHeight);
+        else
+            RenderRasterFrame(cmdBuf, swapchainTexture, swapchainWidth, swapchainHeight);
 
         // ── ImGui pass (renders on top of 3D scene) ──
         if (imguiInitialized)
@@ -536,9 +640,12 @@ void RenderApp::RenderFrame()
 
 void RenderApp::Cleanup()
 {
+    // Release the BVH threat
+    StopBVHBuild();
+    
     // Wait for all GPU work to finish before releasing resources
     if (ctx.GetDevice())
-        SDL_WaitForGPUIdle(ctx.GetDevice());
+    SDL_WaitForGPUIdle(ctx.GetDevice());
 
     // Shutdown ImGui
     if (imguiInitialized)
@@ -548,6 +655,8 @@ void RenderApp::Cleanup()
         ImGui::DestroyContext();
         imguiInitialized = false;
     }
+
+    ReleaseRTResources();
 
     if (sampler)
         SDL_ReleaseGPUSampler(ctx.GetDevice(), sampler);

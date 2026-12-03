@@ -16,6 +16,8 @@
 
 #include <vector>
 #include <string>
+#include <atomic>
+#include <thread>
 
 class RenderApp
 {
@@ -47,6 +49,12 @@ private:
 
     // Helpers
     void UpdateDepthTexture(Uint32 width, Uint32 height);
+    void StartBVHBuild();
+    void StopBVHBuild();
+    void UploadRTResources();
+    void ReleaseRTResources();
+    void RenderRasterFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
+    void RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
 
     // Global light
     app::FragmentUniforms mainLight;
@@ -71,6 +79,18 @@ private:
     SDL_GPUTexture *depthTexture = nullptr;
     Uint32 currentDepthWidth = 0;
     Uint32 currentDepthHeight = 0;
+
+    // Mode & background BVH state
+    app::RenderMode currentMode = app::RASTERIZATION;
+    bool wantsRayTracing = false;
+
+    std::thread bvhBuildThread;
+    std::atomic<bool> bvhBuilding{false};
+    std::atomic<bool>    bvhReady{false};
+    std::atomic<bool>   bvhCancel{false};
+    std::atomic<float> bvhProgress{0.0f};
+    bool rtBuffersUploaded = false;
+
 
     // ImGui state
     bool imguiInitialized = false;

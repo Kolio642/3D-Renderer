@@ -3,8 +3,10 @@
 #include <SDL3/SDL.h>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
 #include <glm/mat4x4.hpp>
 
+#include <cstdint>
 #include <vector>
 #include <string>
 
@@ -98,6 +100,64 @@ namespace app
         glm::vec3 position;
         glm::vec3 color;
         float intensity;
+    };
+
+    // GPU-data structs
+
+    struct GPURTTriangle    // 16-byte aligned
+    {
+        glm::vec4 v0;           // xyz - vertex position, w - padding
+        glm::vec4 v1;   
+        glm::vec4 v2;
+        glm::vec4 n0;           // xyz - vertex normals, w - padding
+        glm::vec4 n1;
+        glm::vec4 n2;
+        glm::vec4 faceNormal;   // xyz - geometric normal, w - padding
+        int32_t materialIndex;  // Index to GPUMaterial buffer 
+        int32_t _pad0;
+        int32_t _pad1;          // Total = 128 bytes
+        int32_t _pad2;
+
+    };
+
+    struct GPUMaterial  // 16-byte aligned
+    {
+        glm::vec4 albedo;   // xyz - Kd, w - padding
+        glm::vec4 emission; // xyz = Ke, w - padding
+        int32_t type;       // references app::MaterialType
+        float roughness;    
+        float _pad0;    
+        float _pad1;
+
+    };
+    
+    struct GPUPointLight
+    {
+        glm::vec4 position;         // xyz - world position, w - padding
+        glm::vec4 colorIntensity;   // rgba (colour + intensity)
+    };
+    
+    struct GPUBVHNode
+    {
+        glm::vec4 boundsMin;
+        glm::vec4 boundsMax;
+        int32_t leftChild;         // -1 if leaf
+        int32_t rightChild;        // -1 if leaf 
+        int32_t triangleStart;     // First index in triangle buffer (leaves only)
+        int32_t triangleCount;     // > 0 for leaf, 0 for internal node
+    };
+    
+
+    struct RTUniforms
+    {
+        glm::vec4 cameraPos;
+        glm::vec4 cameraForward;
+        glm::vec4 cameraRight;
+        glm::vec4 cameraUp;
+        uint32_t width;
+        uint32_t height;
+        uint32_t lightCount;
+        float tanHalfFov;           // std::tan(glm::radians(fov) * 0.5f)
     };
     
     struct LoadedMesh

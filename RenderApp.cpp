@@ -24,13 +24,13 @@ RenderApp::~RenderApp()
 void RenderApp::StopBVHBuild()
 {
     bvhCancel = true;
-    if(bvhBuildThread.joinable())
+    if (bvhBuildThread.joinable())
         bvhBuildThread.join();
-    
-        bvhBuilding = false;
-        bvhReady = false;
-        bvhCancel = false;
-        bvhProgress = 0.0f;
+
+    bvhBuilding = false;
+    bvhReady = false;
+    bvhCancel = false;
+    bvhProgress = 0.0f;
 }
 
 void RenderApp::StartBVHBuild()
@@ -39,7 +39,8 @@ void RenderApp::StartBVHBuild()
     rtBuffersUploaded = false;
     bvhBuilding = true;
 
-    bvhBuildThread = std::thread([this](){
+    bvhBuildThread = std::thread([this]()
+                                 {
 
         // Read-only access to scene.GetTriangles()
         const auto &tris = scene.GetTriangles();
@@ -63,18 +64,129 @@ void RenderApp::StartBVHBuild()
             bvhReady = true;
         }
 
-        bvhBuilding = false;
-    });
+        bvhBuilding = false; });
 }
 
 void RenderApp::UploadRTResources()
 {
-    // To do
+    ReleaseRTResources();
+
+    const auto &cpuTris = scene.GetTriangles();
+    const auto &cpuMats = scene.GetMaterials();
+
+    // Pack Materials
+    std::vector<app::GPUMaterial> gpuMats;
+    gpuMats.reserve(std::max<size_t>(cpuMats.size(), 1));
+    for (const auto &mat : cpuMats)
+    {
+        app::GPUMaterial gm{};
+        gm.albedo = glm::vec4(mat.albedo, 0.0f);
+        gm.emission = glm::vec4(mat.emission, 0.0f);
+        gm.type = static_cast<int32_t>(mat.type);
+        gm.roughness = mat.roughness;
+
+        gpuMats.push_back(gm);
+    }
+
+    if (gpuMats.empty())
+    {
+        app::GPUMaterial fallback{};
+        fallback.albedo = glm::vec4(0.8f, 0.8f, 0.8f, 0.0f);
+        fallback.type = app::DIFFUSE;
+        fallback.roughness = 1.0f;
+        gpuMats.push_back(fallback);
+    }
+
+    // Pack Triangle
+    std::vector<app::GPURTTriangle> gpuTris;
+    gpuTris.reserve(std::max<size_t>(cpuTris.size(), 1));
+    const int maxMatIndex = static_cast<int>(gpuMats.size()) - 1;
+    for (const auto &tri : cpuTris)
+    {
+        app::GPURTTriangle gt{};
+        gt.v0 = glm::vec4(tri.v0, 0.0f);
+        gt.v1 = glm::vec4(tri.v1, 0.0f);
+        gt.v2 = glm::vec4(tri.v2, 0.0f);
+        gt.n0 = glm::vec4(tri.n0, 0.0f);
+        gt.n1 = glm::vec4(tri.n1, 0.0f);
+        gt.n2 = glm::vec4(tri.n2, 0.0f);
+        gt.faceNormal = glm::vec4(tri.faceNormal, 0.0f);
+        gt.materialIndex = (tri.materialIndex >= 0 && tri.materialIndex <= maxMatIndex)
+                               ? tri.materialIndex
+                               : 0;
+
+        gpuTris.push_back(gt);
+    }
+    if (gpuTris.empty())
+        gpuTris.push_back(app::GPURTTriangle{});
+
+    // Pack Point Light
+    rtLightCount = static_cast<uint32_t>(pointLights.size());
+    std::vector<app::GPUPointLight> gpuLights;
+    gpuLights.reserve(std::max<size_t>(pointLights.size(), 1));
+    for (const auto &light : pointLights)
+    {
+        app::GPUPointLight gl{};
+        gl.position = glm::vec4(light.position, 0.0f);
+        gl.colorIntensity = glm::vec4(light.color, light.intensity);
+
+        gpuLights.push_back(gl);
+    }
+    if (gpuLights.empty())
+        gpuLights.push_back(app::GPUPointLight{});
+
+    // 4. Placeholder BVH buffer (1 root-leaf spanning the normalized [-1, 1] scene).
+    // Phase 4 replaces this with the sorted triangle array + real BVH nodes.
+    app::GPUBVHNode placeholderRoot{};
+    placeholderRoot.boundsMin = glm::vec4(-1.5f, -1.5f, -1.5f, 0.0f);
+    placeholderRoot.boundsMax = glm::vec4(1.5f, 1.5f, 1.5f, 0.0f);
+    placeholderRoot.leftChild = -1;
+    placeholderRoot.rightChild = -1;
+    placeholderRoot.triangleStart = 0;
+    placeholderRoot.triangleCount = static_cast<int32_t>(cpuTris.size());
+
+    // Upload all storage buffers
+    rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
+    rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Materials");
+    rtLightBuffer = CreateStorageBuffer(gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
+    rtBVHBuffer = CreateStorageBuffer(&placeholderRoot, sizeof(app::GPUBVHNode), "RT BVH");
+
+    std::cout << "[RT Upload] Tris: " << cpuTris.size()
+              << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B)"
+              << " | Mats: " << cpuMats.size()
+              << " (" << (gpuMats.size() * sizeof(app::GPUMaterial)) << " B)"
+              << " | Lights: " << rtLightCount
+              << " | BVH: 1 placeholder node\n";
 }
 
 void RenderApp::ReleaseRTResources()
 {
-    // To do
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+    if (gpu)
+    {
+        if (rtTriangleBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtTriangleBuffer);
+            rtTriangleBuffer = nullptr;
+        }
+        if (rtMaterialBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtMaterialBuffer);
+            rtMaterialBuffer = nullptr;
+        }
+        if (rtLightBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtLightBuffer);
+            rtLightBuffer = nullptr;
+        }
+        if (rtBVHBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtBVHBuffer);
+            rtBVHBuffer = nullptr;
+        }
+    }
+
+    rtLightCount = 0;
     rtBuffersUploaded = false;
 }
 
@@ -108,7 +220,7 @@ bool RenderApp::Initialize()
         }
     }
 
-    if(!LoadScene(startIndex))
+    if (!LoadScene(startIndex))
         return false;
     if (!CreatePipeline())
         return false;
@@ -159,42 +271,42 @@ void RenderApp::DiscoverScenes()
     namespace fs = std::filesystem;
     availableScenes.clear();
 
-    if(!fs::exists("resources"))
+    if (!fs::exists("resources"))
         return;
-    
-    for(const auto &entry : fs::recursive_directory_iterator("resources"))
+
+    for (const auto &entry : fs::recursive_directory_iterator("resources"))
     {
-        if(!entry.is_regular_file() || entry.path().extension() != ".obj")
+        if (!entry.is_regular_file() || entry.path().extension() != ".obj")
             continue;
-        
-            app::SceneEntry sceneEntry{};
-            sceneEntry.objPath = entry.path().generic_string();
-            fs::path parent = entry.path().parent_path();
-            sceneEntry.mtlDir = parent.empty() ? "" : (parent.generic_string() + "/");
-            sceneEntry.displayName = fs::relative(entry.path(), "resources").generic_string();
-            availableScenes.push_back(sceneEntry);
+
+        app::SceneEntry sceneEntry{};
+        sceneEntry.objPath = entry.path().generic_string();
+        fs::path parent = entry.path().parent_path();
+        sceneEntry.mtlDir = parent.empty() ? "" : (parent.generic_string() + "/");
+        sceneEntry.displayName = fs::relative(entry.path(), "resources").generic_string();
+        availableScenes.push_back(sceneEntry);
     }
 
     // Sort Scenes by displayName
     std::sort(availableScenes.begin(), availableScenes.end(),
               [](const app::SceneEntry &a, const app::SceneEntry &b)
-              { return a.displayName < b.displayName;});
+              { return a.displayName < b.displayName; });
 }
 
 bool RenderApp::LoadScene(int index)
 {
-    if(index < 0 || index >= static_cast<int>(availableScenes.size()))
+    if (index < 0 || index >= static_cast<int>(availableScenes.size()))
         return false;
 
-    const app::SceneEntry & entry = availableScenes[index];
+    const app::SceneEntry &entry = availableScenes[index];
     app::LoadedMesh mesh = MeshLoader::LoadOBJ(ctx.GetDevice(), entry.objPath, entry.mtlDir);
 
-    if(mesh.vertices.empty())
+    if (mesh.vertices.empty())
     {
         std::cerr << "Failed to load mesh or mesh has no vertices" << entry.objPath << '\n';
         return false;
     }
-    
+
     StopBVHBuild();
     SDL_WaitForGPUIdle(ctx.GetDevice());
     ReleaseRTResources();
@@ -207,7 +319,7 @@ bool RenderApp::LoadScene(int index)
     StartBVHBuild();
 
     std::ofstream out("last_scene.txt");
-    if(out)
+    if (out)
         out << entry.displayName << '\n';
 
     return true;
@@ -225,13 +337,13 @@ void RenderApp::SeedLightFromScene()
     glm::vec3 sumEmission(0.0f);
     int emissiveCount = 0;
 
-    for(const auto &tri : tris)
+    for (const auto &tri : tris)
     {
-        if(tri.materialIndex < 0 || tri.materialIndex >= static_cast<int>(mats.size()))
+        if (tri.materialIndex < 0 || tri.materialIndex >= static_cast<int>(mats.size()))
             continue;
 
-        const auto&mat = mats[tri.materialIndex];
-        if(mat.type == app::EMISSIVE)
+        const auto &mat = mats[tri.materialIndex];
+        if (mat.type == app::EMISSIVE)
         {
             sumPos += (tri.v0 + tri.v1 + tri.v2) / 3.0f;
             sumNormal += tri.faceNormal;
@@ -240,10 +352,10 @@ void RenderApp::SeedLightFromScene()
         }
     }
 
-    if(emissiveCount > 0)
+    if (emissiveCount > 0)
     {
         glm::vec3 avgPos = sumPos / static_cast<float>(emissiveCount);
-        glm:: vec3 avgNorms = glm::length(sumNormal) > 1e-6f ? glm::normalize(sumNormal) : glm::vec3(0.0f, -1.0f, 0.0f);
+        glm::vec3 avgNorms = glm::length(sumNormal) > 1e-6f ? glm::normalize(sumNormal) : glm::vec3(0.0f, -1.0f, 0.0f);
         glm::vec3 avgEmit = sumEmission / static_cast<float>(emissiveCount);
         float peak = std::max({avgEmit.r, avgEmit.g, avgEmit.b, 1e-4f});
 
@@ -254,7 +366,7 @@ void RenderApp::SeedLightFromScene()
         pointLights.push_back({glm::vec3(0.0f, 1.2f, 1.8f), glm::vec3(1.0f, 0.98f, 0.95f), 2.5f});
     }
 
-    mainLight.lightPosition = glm::vec4(pointLights[0].position,1.0f);
+    mainLight.lightPosition = glm::vec4(pointLights[0].position, 1.0f);
     mainLight.lightColor = glm::vec4(pointLights[0].color, pointLights[0].intensity);
 }
 
@@ -353,27 +465,27 @@ void RenderApp::Run()
             fpsUpdateTimer = 0.0f;
         }
 
-        if(pendingSceneIndex >= 0 && pendingSceneIndex != currentSceneIndex)
+        if (pendingSceneIndex >= 0 && pendingSceneIndex != currentSceneIndex)
         {
             LoadScene(pendingSceneIndex);
             pendingSceneIndex = -1;
         }
 
-        if(bvhReady && !rtBuffersUploaded)
+        if (bvhReady && !rtBuffersUploaded)
         {
-            if(bvhBuildThread.joinable())
+            if (bvhBuildThread.joinable())
                 bvhBuildThread.join();
-            
+
             bvhBuilding = false;
             UploadRTResources();
             rtBuffersUploaded = true;
         }
 
-        if(wantsRayTracing && rtBuffersUploaded)
+        if (wantsRayTracing && rtBuffersUploaded)
             currentMode = app::RAY_TRACING;
         else
             currentMode = app::RASTERIZATION;
-    
+
         HandleEvents(running);
         if (!imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
@@ -428,17 +540,17 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     ImGui::Text("FPS: %.1f", fps);
     ImGui::Separator();
 
-    if(!availableScenes.empty() && currentSceneIndex >= 0)
+    if (!availableScenes.empty() && currentSceneIndex >= 0)
     {
         const char *preview = availableScenes[currentSceneIndex].displayName.c_str();
-        if(ImGui::BeginCombo("Scene", preview))
+        if (ImGui::BeginCombo("Scene", preview))
         {
-            for(int i = 0; i < static_cast<int>(availableScenes.size()); i++)
+            for (int i = 0; i < static_cast<int>(availableScenes.size()); i++)
             {
                 bool selected = (i == currentSceneIndex);
-                if(ImGui::Selectable(availableScenes[i].displayName.c_str(), selected))
+                if (ImGui::Selectable(availableScenes[i].displayName.c_str(), selected))
                     pendingSceneIndex = i;
-                if(selected)
+                if (selected)
                     ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
@@ -446,16 +558,14 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
         ImGui::Text("Triangles: %zu | Materials: %zu", scene.GetTriangles().size(), scene.GetMaterials().size());
     }
 
-
-    // Mode selector
+    // Mode selector (placeholder — will be functional in Phase 2)
     int modeChoice = wantsRayTracing ? 1 : 0;
-    ImGui::Text("Render Mode:");
+    ImGui::Text("Render Mode");
     if (ImGui::RadioButton("Rasterization", &modeChoice, 0))
         wantsRayTracing = false;
     ImGui::SameLine();
     if (ImGui::RadioButton("Ray Tracing", &modeChoice, 1))
         wantsRayTracing = true;
-
     if (bvhBuilding)
         ImGui::ProgressBar(bvhProgress.load(), ImVec2(-1.0f, 0.0f), "Building BVH...");
     else if (rtBuffersUploaded)
@@ -517,7 +627,7 @@ void RenderApp::UpdateDepthTexture(Uint32 width, Uint32 height)
         if (depthTexture)
             SDL_ReleaseGPUTexture(ctx.GetDevice(), depthTexture);
 
-        // Create the new Texture based on the newly resized dimentions of the screen
+        // Create the new Texture based on the newly resized dimensions of the screen
         SDL_GPUTextureCreateInfo depthTextureInfo{};
         depthTextureInfo.type = SDL_GPU_TEXTURETYPE_2D;
         depthTextureInfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
@@ -533,9 +643,95 @@ void RenderApp::UpdateDepthTexture(Uint32 width, Uint32 height)
     }
 }
 
-void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height)
+SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes, const char *debugName)
 {
-    // Phase 2 stub: clear to dark teal for verifying mode switch
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+    if (!gpu || !data || sizeBytes == 0 || sizeBytes > UINT32_MAX)
+    {
+        std::cerr << "CreateStorageBuffer: invalid arguments (size =" << sizeBytes << ")\n";
+        return nullptr;
+    }
+
+    Uint32 byteSize = static_cast<Uint32>(sizeBytes);
+
+    SDL_PropertiesID props = 0;
+    if (debugName != nullptr)
+    {
+        props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_GPU_BUFFER_CREATE_NAME_STRING, debugName);
+    }
+
+    SDL_GPUBufferCreateInfo bufInfo{};
+    bufInfo.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+    bufInfo.size = byteSize;
+    bufInfo.props = props;
+
+    SDL_GPUBuffer *gpuBuffer = SDL_CreateGPUBuffer(gpu, &bufInfo);
+    if (!props)
+        SDL_DestroyProperties(props);
+
+    if (!gpuBuffer)
+    {
+        std::cerr << "SDL_CreateBuffer failed: " << SDL_GetError() << "\n";
+        return nullptr;
+    }
+
+    SDL_GPUTransferBufferCreateInfo transferInfo{};
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transferInfo.size = byteSize;
+
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(gpu, &transferInfo);
+    if (!transfer)
+    {
+        std::cerr << "SDL_CreateGPUTransferBuffer failed: " << SDL_GetError() << "\n";
+        SDL_ReleaseGPUBuffer(gpu, gpuBuffer);
+        return nullptr;
+    }
+
+    void *mapped = SDL_MapGPUTransferBuffer(gpu, transfer, false);
+    if (!mapped)
+    {
+        std::cerr << "SDL_MapGPUTransferBuffer faliled: " << SDL_GetError() << "\n";
+        SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+        SDL_ReleaseGPUBuffer(gpu, gpuBuffer);
+        return nullptr;
+    }
+    std::memcpy(mapped, data, byteSize);
+    SDL_UnmapGPUTransferBuffer(gpu, transfer);
+
+    SDL_GPUCommandBuffer *cmdBuf = SDL_AcquireGPUCommandBuffer(gpu);
+    if (!cmdBuf)
+    {
+        std::cerr << "SDL_AcqureGPUCommandBuffer failed: " << SDL_GetError() << "\n";
+        SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+        SDL_ReleaseGPUBuffer(gpu, gpuBuffer);
+        return nullptr;
+    }
+
+    SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(cmdBuf);
+
+    SDL_GPUTransferBufferLocation src{};
+    src.transfer_buffer = transfer;
+    src.offset = 0;
+
+    SDL_GPUBufferRegion dst{};
+    dst.buffer = gpuBuffer;
+    dst.offset = 0;
+    dst.size = byteSize;
+
+    SDL_UploadToGPUBuffer(copyPass, &src, &dst, false);
+    SDL_EndGPUCopyPass(copyPass);
+    SDL_SubmitGPUCommandBuffer(cmdBuf);
+
+    SDL_ReleaseGPUTransferBuffer(gpu, transfer);
+    return gpuBuffer;
+}
+
+void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture, Uint32 width, Uint32 height)
+{
+    // To Do
+    // Clear to dark teal for debugging
+
     SDL_GPUColorTargetInfo colorTargetInfo{};
     colorTargetInfo.texture = swapchainTexture;
     colorTargetInfo.clear_color = SDL_FColor{0.05f, 0.14f, 0.18f, 1.0f};
@@ -546,7 +742,7 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture
     SDL_EndGPURenderPass(clearPass);
 }
 
-void RenderApp::RenderRasterFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height)
+void RenderApp::RenderRasterFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture, Uint32 width, Uint32 height)
 {
     UpdateDepthTexture(width, height);
 
@@ -640,12 +836,12 @@ void RenderApp::RenderFrame()
 
 void RenderApp::Cleanup()
 {
-    // Release the BVH threat
+    // Release the BVH thread
     StopBVHBuild();
-    
+
     // Wait for all GPU work to finish before releasing resources
     if (ctx.GetDevice())
-    SDL_WaitForGPUIdle(ctx.GetDevice());
+        SDL_WaitForGPUIdle(ctx.GetDevice());
 
     // Shutdown ImGui
     if (imguiInitialized)

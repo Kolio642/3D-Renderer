@@ -152,6 +152,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                     result.materials.push_back(fallback);
                     result.textures.push_back(nullptr);
                 }
+                material_id = defaultMaterialId;
             }
 
             // Extract diffuse and emissive colors from the material

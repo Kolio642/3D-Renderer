@@ -55,6 +55,7 @@ private:
     void ReleaseRTResources();
     void RenderRasterFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
     void RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
+    SDL_GPUBuffer* CreateStorageBuffer(const void* data, size_t sizeBytes, const char* debugName = nullptr);
 
     // Global light
     app::FragmentUniforms mainLight;
@@ -90,6 +91,14 @@ private:
     std::atomic<bool>   bvhCancel{false};
     std::atomic<float> bvhProgress{0.0f};
     bool rtBuffersUploaded = false;
+
+    // Ray tracing GPU buffers
+    SDL_GPUBuffer* rtTriangleBuffer = nullptr;
+    SDL_GPUBuffer* rtMaterialBuffer = nullptr;
+    SDL_GPUBuffer* rtLightBuffer    = nullptr;
+    SDL_GPUBuffer* rtBVHBuffer      = nullptr;
+    uint32_t       rtLightCount     = 0;
+
 
 
     // ImGui state

@@ -13,3 +13,6 @@ main
 
 # Vendored libraries
 vendor/
+
+imgui.ini
+last_scene.txt

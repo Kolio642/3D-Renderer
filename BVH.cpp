@@ -1,0 +1,147 @@
+#include "BVH.h"
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <limits>
+
+#include <glm/glm.hpp>
+
+void BVH::Clear()
+{
+    nodes.clear();
+    sortedIndices.clear();
+}
+
+void BVH::Build(const std::vector<app::RTTriangle> &tris,
+                const std::atomic<bool> &cancel,
+                std::atomic<float> &progress)
+{
+    Clear();
+
+    const size_t total = tris.size();
+    if (total == 0)
+    {
+        progress.store(1.0f, std::memory_order_relaxed);
+        return;
+    }
+
+    auto startTime = std::chrono::steady_clock::now();
+
+    nodes.reserve(total * 2);
+    sortedIndices.resize(total);
+
+    BuildContext ctx{tris, {}, {}, {}, cancel, progress, 0};
+    ctx.triMin.resize(total);
+    ctx.triMax.resize(total);
+    ctx.triCentroid.resize(total);
+
+    // Precompute per-triangle AABB and centroid once so recursion never re-reads all 3 vertices
+    for (uint32_t i = 0; i < total; i++)
+    {
+        if (cancel.load(std::memory_order_relaxed))
+        {
+            Clear();
+            return;
+        }
+
+        const auto &t = tris[i];
+        ctx.triMin[i] = glm::min(glm::min(t.v0, t.v1), t.v2);
+        ctx.triMax[i] = glm::max(glm::max(t.v0, t.v1), t.v2);
+        ctx.triCentroid[i] = (t.v0 + t.v1 + t.v2) / 3.0f;
+        sortedIndices[i] = static_cast<uint32_t>(i);
+    }
+
+    BuildRecursive(ctx, 0, static_cast<uint32_t>(total));
+
+    if (cancel.load(std::memory_order_relaxed))
+    {
+        Clear();
+        return;
+    }
+
+    progress.store(1.0f, std::memory_order_relaxed);
+
+    auto endTime = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(endTime - startTime).count();
+    std::cout << "[BVH] Built " << nodes.size() << " nodes for "
+              << total << " triangles in " << ms << " ms\n";
+}
+
+int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
+{
+    if (ctx.cancel.load(std::memory_order_relaxed))
+        return -1;
+
+    // Node [0] is the root
+    const int32_t nodeIdx = static_cast<int32_t>(nodes.size());
+    nodes.push_back(app::GPUBVHNode{});
+
+    // Compute tight AABB enclosing all tiangles in [start, start + count)
+    glm::vec3 bMin(std::numeric_limits<float>::max());
+    glm::vec3 bMax(std::numeric_limits<float>::lowest());
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const uint32_t triIdx = sortedIndices[start + i];
+        bMin = glm::min(bMin, ctx.triMin[triIdx]);
+        bMax = glm::max(bMax, ctx.triMax[triIdx]);
+    }
+
+    nodes[nodeIdx].boundsMin = glm::vec4(bMin, 0.0f);
+    nodes[nodeIdx].boundsMax = glm::vec4(bMax, 0.0f);
+
+    // Leaf node base case
+    if (count <= MAX_LEAF_SIZE)
+    {
+        nodes[nodeIdx].leftChild = -1;
+        nodes[nodeIdx].rightChild = -1;
+        nodes[nodeIdx].triangleStart = static_cast<int32_t>(start);
+        nodes[nodeIdx].triangleCount = static_cast<int32_t>(count);
+
+        ctx.placedTriangles += count;
+        const size_t total = ctx.tris.size();
+        if (ctx.placedTriangles % 256 == 0 || ctx.placedTriangles == total)
+        {
+            ctx.progress.store(static_cast<float>(ctx.placedTriangles) / static_cast<float>(total), std::memory_order_relaxed);
+        }
+
+        return nodeIdx;
+    }
+
+    // Split along the longest axis of this node's bounding box
+    const glm::vec3 extent = bMax - bMin;
+    int axis = 0;
+    if (extent.y > extent.x)
+        axis = 1;
+    if (extent.z > extent[axis])
+        axis = 2;
+
+    const uint32_t mid = start + count / 2;
+
+    std::nth_element(
+        sortedIndices.begin() + start,
+        sortedIndices.begin() + mid,
+        sortedIndices.begin() + start + count,
+        [&](uint32_t a, uint32_t b)
+        {
+            return ctx.triCentroid[a][axis] < ctx.triCentroid[b][axis];
+        });
+
+    const uint32_t leftCount = mid - start;
+    const uint32_t rightCount = count - leftCount;
+
+    const int32_t leftChild = BuildRecursive(ctx, start, leftCount);
+    if (leftChild < 0)
+        return -1;
+
+    const int32_t rightChild = BuildRecursive(ctx, mid, rightCount);
+    if (rightChild < 0)
+        return -1;
+
+    nodes[nodeIdx].leftChild = leftChild;
+    nodes[nodeIdx].rightChild = rightChild;
+    nodes[nodeIdx].triangleStart = 0;
+    nodes[nodeIdx].triangleCount = 0;
+
+    return nodeIdx;
+}

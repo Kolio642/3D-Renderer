@@ -28,6 +28,7 @@ add_executable(${PROJECT_NAME}
     SceneData.cpp
     ShaderManager.cpp
     ${IMGUI_SOURCES}
+    BVH.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE

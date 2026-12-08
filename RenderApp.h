@@ -5,6 +5,7 @@
 #include "MeshLoader.h"
 #include "SceneData.h"
 #include "ShaderManager.h"
+#include "BVH.h"
 #include "Types.h"
 
 #include <SDL3/SDL.h>
@@ -82,6 +83,7 @@ private:
     Uint32 currentDepthHeight = 0;
 
     // Mode & background BVH state
+    BVH bvh;
     app::RenderMode currentMode = app::RASTERIZATION;
     bool wantsRayTracing = false;
 

@@ -27,6 +27,8 @@ void RenderApp::StopBVHBuild()
     if (bvhBuildThread.joinable())
         bvhBuildThread.join();
 
+    bvh.Clear();
+
     bvhBuilding = false;
     bvhReady = false;
     bvhCancel = false;
@@ -44,20 +46,9 @@ void RenderApp::StartBVHBuild()
 
         // Read-only access to scene.GetTriangles()
         const auto &tris = scene.GetTriangles();
-        const size_t total = tris.size();
 
-        // BVH implementation
-
-        for(size_t i = 0; i < total; i++)
-        {
-            if(bvhCancel)
-                return;
+        bvh.Build(tris, bvhCancel, bvhProgress);
             
-            // Update progress periodically
-            if(i % 1024 == 0 || i + 1 == total)
-                bvhProgress = total > 0 ? static_cast<float>(i + 1) / static_cast<float>(total) : 1.0f;
-        }
-
         if(!bvhCancel)
         {
             bvhProgress = 1.0f;
@@ -97,12 +88,16 @@ void RenderApp::UploadRTResources()
         gpuMats.push_back(fallback);
     }
 
-    // Pack Triangle
+    // Pack Triangles in BVH
     std::vector<app::GPURTTriangle> gpuTris;
-    gpuTris.reserve(std::max<size_t>(cpuTris.size(), 1));
+    const auto &sortedIndices = bvh.GetSortedIndices();
+    const auto &bvhNodes = bvh.GetNodes();
+
+    gpuTris.reserve(std::max<size_t>(sortedIndices.size(), 1));
     const int maxMatIndex = static_cast<int>(gpuMats.size()) - 1;
-    for (const auto &tri : cpuTris)
+    for (uint32_t triIdx : sortedIndices)
     {
+        const auto &tri = cpuTris[triIdx];
         app::GPURTTriangle gt{};
         gt.v0 = glm::vec4(tri.v0, 0.0f);
         gt.v1 = glm::vec4(tri.v1, 0.0f);
@@ -117,6 +112,7 @@ void RenderApp::UploadRTResources()
 
         gpuTris.push_back(gt);
     }
+
     if (gpuTris.empty())
         gpuTris.push_back(app::GPURTTriangle{});
 
@@ -135,28 +131,23 @@ void RenderApp::UploadRTResources()
     if (gpuLights.empty())
         gpuLights.push_back(app::GPUPointLight{});
 
-    // 4. Placeholder BVH buffer (1 root-leaf spanning the normalized [-1, 1] scene).
-    // Phase 4 replaces this with the sorted triangle array + real BVH nodes.
-    app::GPUBVHNode placeholderRoot{};
-    placeholderRoot.boundsMin = glm::vec4(-1.5f, -1.5f, -1.5f, 0.0f);
-    placeholderRoot.boundsMax = glm::vec4(1.5f, 1.5f, 1.5f, 0.0f);
-    placeholderRoot.leftChild = -1;
-    placeholderRoot.rightChild = -1;
-    placeholderRoot.triangleStart = 0;
-    placeholderRoot.triangleCount = static_cast<int32_t>(cpuTris.size());
+    std::vector<app::GPUBVHNode> uploadNodes = bvhNodes;
+    if(uploadNodes.empty())
+        uploadNodes.push_back(app::GPUBVHNode{});
 
     // Upload all storage buffers
     rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
     rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Materials");
     rtLightBuffer = CreateStorageBuffer(gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
-    rtBVHBuffer = CreateStorageBuffer(&placeholderRoot, sizeof(app::GPUBVHNode), "RT BVH");
+    rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
     std::cout << "[RT Upload] Tris: " << cpuTris.size()
               << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B)"
               << " | Mats: " << cpuMats.size()
               << " (" << (gpuMats.size() * sizeof(app::GPUMaterial)) << " B)"
               << " | Lights: " << rtLightCount
-              << " | BVH: 1 placeholder node\n";
+              << " | BVH: " << bvhNodes.size()
+              << " nodes (" << (uploadNodes.size() * sizeof(app::GPUBVHNode)) << " B)\n";
 }
 
 void RenderApp::ReleaseRTResources()

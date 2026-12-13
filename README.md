@@ -1,133 +1,79 @@
 # 3DRenderer
 
-A modern, real-time 3D renderer built in **C++17** utilizing the next-generation **SDL3 GPU API** and **Metal Shading Language (MSL)** on macOS.
+An interactive 3D graphics and ray tracing playground built from scratch for macOS. Load 3D scenes, fly around freely in first-person, and switch live between classic **Rasterization** and **Ray Tracing** from a built-in control panel.
 
 ---
 
-## Overview
+## What It Does
 
-**3DRenderer** demonstrates how to build a clean, modern 3D graphics application using SDL3's high-performance hardware-accelerated GPU abstraction layer (`SDL_GPUDevice`). Designed to move away from legacy graphics pipelines, it runs custom Metal shaders directly on Apple Silicon and Intel Macs with low overhead, programmable pipelines, and automated resource binding.
+This project is a hands-on graphics learning playground built with C++, SDL3, Metal, and Dear ImGui:
 
-The renderer features Wavefront `.obj` model loading with multi-material support (`.mtl`), texture mapping, vertex deduplication, directional Lambertian lighting, dynamic depth buffering, and an interactive 6DoF first-person camera.
+- **Two Rendering Modes:** Explore any scene using traditional Rasterization or switch to GPU-accelerated Ray Tracing once the scene finishes preparing in the background.
+- **Live Scene Switching:** Drop any `.obj` model into `resources/` and swap between scenes right from the UI dropdown—your last opened scene is remembered next time you launch.
+- **Interactive Control Panel:** Adjust lighting (point or directional, position, color, intensity, ambient light), toggle tone mapping, inspect surface normals or flat colors in ray tracing mode, and track live FPS and ray throughput.
+- **Free-Fly Camera:** Fly around rooms, inspect models up close, or snap back to the starting view with a single click.
 
 ---
 
-## Features
+## Included Scenes
 
-- **SDL3 GPU Abstraction**: Direct hardware rendering via `SDL_GPUDevice` utilizing the Metal backend (`SDL_GPU_SHADERFORMAT_MSL`).
-- **Programmable Metal Shaders**: Clean vertex and fragment shaders written in MSL (`shaders/triangle.msl`) with vertex attribute inputs, uniform buffers, and sampler bindings.
-- **Wavefront OBJ & MTL Support**: Loads multi-mesh scenes and parses materials with diffuse colors and texture maps using `tiny_obj_loader`.
-- **Submesh Batching & Material Splitting**: Groups draw calls into submeshes based on material ID, binding the respective diffuse texture or a generated 1x1 white fallback texture.
-- **Vertex Deduplication**: Hashes and indexes unique vertex attributes (position, normal, UV, material ID) to minimize memory footprint and optimize GPU vertex caches.
-- **Model Centering & Normalization**: Automatically calculates axis-aligned bounding boxes (AABB) to center and scale loaded models to fit within the viewport.
-- **Directional & Ambient Lighting**: Real-time Lambertian diffuse shading combined with ambient light in the fragment stage.
-- **Dynamic Depth Testing**: 32-bit floating-point depth buffer (`SDL_GPU_TEXTUREFORMAT_D32_FLOAT`) with automatic recreation and aspect ratio updates upon window resizing.
-- **6DoF Free-Fly Camera**: First-person camera with mouse-look pitch/yaw clamping, forward/strafe/vertical motion, and sprint boost.
+The `resources/` folder comes ready with several classic graphics test scenes:
+
+- **Cornell Box** (`resources/CornellBox/`) — Multiple variations including Original, Mirror, Sphere, Glossy, Water, and Empty rooms.
+- **Stanford Dragon** (`resources/dragon.obj`) — A detailed ~871k-triangle 3D sculpture.
+- **Sponza** (`resources/sponza/`) — A textured architectural atrium.
+- **Breakfast Room** (`resources/breakfast_room/`) — A sunlit, textured interior scene.
 
 ---
 
 ## Controls
 
-Click inside the window to lock the cursor into first-person look mode.
+Click anywhere on the 3D scene (outside the control panel) to capture the mouse and look around.
 
 | Input | Action |
 | :--- | :--- |
-| **Left Click** | Capture mouse and enable camera look |
-| **Mouse Move** | Look around (Pitch & Yaw) |
-| **Escape (`Esc`)** | Release mouse capture |
-| **`W` / `S`** | Move Forward / Backward |
-| **`A` / `D`** | Strafe Left / Right |
-| **`Space`** | Ascend (Fly Up) |
-| **`Left Shift`** | Descend (Fly Down) |
-| **`Left Ctrl`** | Sprint (2.5x speed boost) |
+| **Left Click** | Capture mouse for camera look |
+| **Mouse Move** | Look around |
+| **`Esc`** | Release mouse cursor to use the UI panel |
+| **`W` / `S` / `A` / `D`** | Move forward, backward, left, right |
+| **`Space` / `Left Shift`** | Fly up / fly down |
+| **`Left Ctrl`** | Sprint (2.5x movement speed) |
 
 ---
 
-## Tech Stack & Dependencies
+## How to Run
 
-- **Language**: C++17
-- **Graphics & Windowing**: [SDL3](https://github.com/libsdl-org/SDL) (SDL_GPU API)
-- **Shader Language**: Metal Shading Language (MSL)
-- **Math Library**: [GLM](https://github.com/g-truc/glm) (OpenGL Mathematics)
-- **Mesh Loading**: [tinyobjloader](https://github.com/tinyobjloader/tinyobjloader) (Header-only)
-- **Image Loading**: [stb_image](https://github.com/nothings/stb) (Header-only)
-- **Build System**: CMake 3.24+
+### 1. Prerequisites (macOS)
 
----
-
-## Project Structure
-
-```text
-3DRenderer/
-├── CMakeLists.txt          # CMake configuration and shader copy target
-├── main.cpp                # Application entry point
-├── RenderApp.h             # Main renderer class definition & vertex structures
-├── RenderApp.cpp           # SDL3 GPU pipeline, mesh setup, and render loop
-├── Camera.h                # First-person view & projection camera class
-├── tiny_obj_loader.h       # OBJ model parser
-├── stb_image.h             # Image loader for textures
-├── shaders/
-│   └── triangle.msl        # Metal vertex & fragment shaders
-├── resources/
-│   ├── breakfast_room/     # Multi-material architectural interior scene
-│   └── dragon.obj          # Stanford Dragon 3D mesh
-└── .vscode/                # VS Code build tasks, launch configs, and Metal LSP settings
-```
-
----
-
-## Getting Started
-
-### Prerequisites
-
-This project is tailored for macOS with Metal support. Ensure you have Xcode Command Line Tools installed:
+Make sure you have Xcode Command Line Tools installed:
 
 ```bash
 xcode-select --install
 ```
 
-Install **SDL3**, **GLM**, and **CMake** using [Homebrew](https://brew.sh/):
+Install **SDL3**, **GLM**, and **CMake** with [Homebrew](https://brew.sh/):
 
 ```bash
 brew install sdl3 glm cmake
 ```
 
-### Build and Run
+### 2. Build and Launch
 
-1. **Clone or navigate to the repository**:
-   ```bash
-   cd /path/to/3DRenderer
-   ```
+From the root of the repository:
 
-2. **Configure with CMake**:
-   ```bash
-   cmake -B build
-   ```
+```bash
+cmake -B build
+cmake --build build
+./build/3DRenderer
+```
 
-3. **Compile the executable**:
-   ```bash
-   cmake --build build
-   ```
-   *(Note: The build process automatically copies the `shaders/` directory next to the output binary).*
-
-4. **Launch the application**:
-   ```bash
-   ./build/3DRenderer
-   ```
+*(Run the binary from the project root so it can locate the `resources/` folder automatically.)*
 
 ---
 
-## Development & VS Code Integration
+## Asset Attributions
 
-Pre-configured `.vscode/` configurations are included in the repository:
-- **Build Task**: Press `Cmd + Shift + B` to trigger the `CMake Build` task.
-- **Configure Task**: Run `CMake Configure` to regenerate build files and `compile_commands.json`.
-- **IntelliSense**: Configured for `clang-arm64` with Homebrew and macOS framework include paths.
-- **Metal LSP**: Syntax highlighting and language association configured for `.msl` files.
-
----
-
-## Assets & Attributions
-
-- **Breakfast Room Scene**: Created by Wig42 (Creative Commons Attribution 3.0), converted and materials corrected by Morgan McGuire & Bitterli.
-- **Stanford Dragon**: Stanford Computer Graphics Laboratory.
+- **Cornell Box:** Created by Guedis Cardenas and Morgan McGuire at Williams College (CC BY 3.0).
+- **Breakfast Room:** Created by Wig42 (CC BY 3.0), converted and materials updated by Morgan McGuire & Benedikt Bitterli.
+- **Sponza:** Original model by Frank Meinl, fixed OBJ version via McGuire Computer Graphics Archive.
+- **Stanford Dragon:** Stanford Computer Graphics Laboratory.

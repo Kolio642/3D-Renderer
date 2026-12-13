@@ -1,0 +1,290 @@
+#include <metal_stdlib>
+
+using namespace metal;
+
+// Must match Types.h byte-for-byte
+struct GPURTTriangle
+{
+    float4 v0;
+    float4 v1;
+    float4 v2;
+    float4 n0;
+    float4 n1;
+    float4 n2;
+    float4 faceNormal;
+    int materialIndex;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+
+struct GPUMaterial
+{
+    float4 albedo;
+    float4 emission;
+    int type;       // 0 = DIFFUSE, 1 = MIRROR, 2 = EMISSIVE
+    float roughness;
+    float _pad0;
+    float _pad1;
+};
+
+struct GPUPointLight
+{
+    float4 position;
+    float4 colorIntensity;
+};
+
+struct GPUBVHNode
+{
+    float4 boundsMin;
+    float4 boundsMax;
+    int leftChild;
+    int rightChild;
+    int triangleStart;
+    int triangleCount;
+};
+
+struct RTUniforms
+{
+    float4 cameraPos;
+    float4 cameraForward;
+    float4 cameraRight;
+    float4 cameraUp;
+    uint width;
+    uint height;
+    uint lightCount;
+    float tanHalfFov;
+    uint debugMode; // 0 = Flat Albedo, 1 = Smooth Normals
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct Ray
+{
+    float3 origin;
+    float3 dir;
+    float3 invDir;
+};
+
+struct HitRecord
+{
+    float t;
+    float u;
+    float v;
+    int triIndex;
+    bool hit;
+};
+
+Ray MakeRay(float3 origin, float3 dir)
+{
+    Ray r;
+    r.origin = origin;
+    r.dir = dir;
+    float3 safeDir = float3(
+        abs(dir.x) > 1e-8f ? dir.x : (dir.x >= 0.0f ? 1e-8f : -1e-8f),
+        abs(dir.y) > 1e-8f ? dir.y : (dir.y >= 0.0f ? 1e-8f : -1e-8f),
+        abs(dir.z) > 1e-8f ? dir.z : (dir.z >= 0.0f ? 1e-8f : -1e-8f)
+    );
+    r.invDir = 1.0f / safeDir;
+    return r;
+}
+
+// Slab method: tests ray against [bMin, bMax] clipped to [0, tMax]
+bool IntersectAABB(Ray ray, float3 bMin, float3 bMax, float tMax, thread float &tNearOut)
+{
+    float3 t0 = (bMin - ray.origin) * ray.invDir;
+    float3 t1 = (bMax - ray.origin) * ray.invDir;
+
+    float3 tSmall = min(t0, t1);
+    float3 tLarge = max(t0, t1);
+
+    float tNear = max(max(tSmall.x, tSmall.y), max(tSmall.z, 0.0f));
+    float tFar  = min(min(tLarge.x, tLarge.y), min(tLarge.z, tMax));
+
+    tNearOut = tNear;
+    return tNear <= tFar;
+}
+
+// Moller-Trumbore ray-triangle intersection
+bool IntersectTriangle(Ray ray, device const GPURTTriangle &tri, float tMax, thread HitRecord &rec)
+{
+    const float DET_EPS = 1e-8f;
+    const float T_EPS   = 1e-5f;
+
+    float3 v0 = tri.v0.xyz;
+    float3 edge1 = tri.v1.xyz - v0;
+    float3 edge2 = tri.v2.xyz - v0;
+
+    float3 h = cross(ray.dir, edge2);
+    float a = dot(edge1, h);
+    if (abs(a) < DET_EPS)
+        return false;
+
+    float f = 1.0f / a;
+    float3 s = ray.origin - v0;
+    float u = f * dot(s, h);
+    if (u < 0.0f || u > 1.0f)
+        return false;
+
+    float3 q = cross(s, edge1);
+    float v = f * dot(ray.dir, q);
+    if (v < 0.0f || (u + v) > 1.0f)
+        return false;
+
+    float t = f * dot(edge2, q);
+    if (t > T_EPS && t < tMax)
+    {
+        rec.t = t;
+        rec.u = u;
+        rec.v = v;
+        rec.hit = true;
+        return true;
+    }
+
+    return false;
+}
+
+HitRecord TraverseBVH(Ray ray,
+                      device const GPUBVHNode *bvhNodes,
+                      device const GPURTTriangle *triangles)
+{
+    HitRecord closest;
+    closest.t = 1e30f;
+    closest.u = 0.0f;
+    closest.v = 0.0f;
+    closest.triIndex = -1;
+    closest.hit = false;
+
+    float tRoot = 0.0f;
+    if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz, bvhNodes[0].boundsMax.xyz, closest.t, tRoot))
+        return closest;
+
+    int stack[64];
+    float stackT[64];
+    int stackPtr = 0;
+
+    stack[stackPtr] = 0;
+    stackT[stackPtr] = tRoot;
+    stackPtr++;
+
+    while (stackPtr > 0)
+    {
+        stackPtr--;
+        int nodeIdx = stack[stackPtr];
+        float nodeT = stackT[stackPtr];
+
+        // A closer hit was found after this node was pushed -> prune
+        if (nodeT > closest.t)
+            continue;
+
+        device const GPUBVHNode &node = bvhNodes[nodeIdx];
+
+        if (node.triangleCount > 0)
+        {
+            for (int i = 0; i < node.triangleCount; i++)
+            {
+                int triIdx = node.triangleStart + i;
+                HitRecord tmp;
+                if (IntersectTriangle(ray, triangles[triIdx], closest.t, tmp))
+                {
+                    closest = tmp;
+                    closest.triIndex = triIdx;
+                }
+            }
+        }
+        else
+        {
+            int left = node.leftChild;
+            int right = node.rightChild;
+
+            float tLeft = 0.0f;
+            float tRight = 0.0f;
+            bool hitLeft  = (left > 0)  && IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,  bvhNodes[left].boundsMax.xyz,  closest.t, tLeft);
+            bool hitRight = (right > 0) && IntersectAABB(ray, bvhNodes[right].boundsMin.xyz, bvhNodes[right].boundsMax.xyz, closest.t, tRight);
+
+            if (hitLeft && hitRight && stackPtr <= 62)
+            {
+                // Push farther child first so the nearer child is popped first
+                if (tLeft < tRight)
+                {
+                    stack[stackPtr] = right; stackT[stackPtr] = tRight; stackPtr++;
+                    stack[stackPtr] = left;  stackT[stackPtr] = tLeft;  stackPtr++;
+                }
+                else
+                {
+                    stack[stackPtr] = left;  stackT[stackPtr] = tLeft;  stackPtr++;
+                    stack[stackPtr] = right; stackT[stackPtr] = tRight; stackPtr++;
+                }
+            }
+            else if (hitLeft && stackPtr < 64)
+            {
+                stack[stackPtr] = left;
+                stackT[stackPtr] = tLeft;
+                stackPtr++;
+            }
+            else if (hitRight && stackPtr < 64)
+            {
+                stack[stackPtr] = right;
+                stackT[stackPtr] = tRight;
+                stackPtr++;
+            }
+        }
+    }
+
+    return closest;
+}
+
+kernel void raytrace_main(
+    constant RTUniforms &uniforms               [[buffer(0)]],
+    device const GPURTTriangle *triangles       [[buffer(1)]],
+    device const GPUMaterial *materials         [[buffer(2)]],
+    device const GPUPointLight *lights          [[buffer(3)]],
+    device const GPUBVHNode *bvhNodes           [[buffer(4)]],
+    texture2d<float, access::write> outTexture  [[texture(0)]],
+    uint2 gid                                   [[thread_position_in_grid]])
+{
+    if (gid.x >= uniforms.width || gid.y >= uniforms.height)
+        return;
+
+    (void)lights; // Used in Phase 6 (direct lighting & shadows)
+
+    // Pixel center -> NDC: X in [-1, 1], Y in [1, -1] (gid.y = 0 is top of image)
+    float2 pixelCenter = float2(gid) + 0.5f;
+    float ndcX = (2.0f * pixelCenter.x / float(uniforms.width)) - 1.0f;
+    float ndcY = 1.0f - (2.0f * pixelCenter.y / float(uniforms.height));
+
+    float aspectRatio = float(uniforms.width) / float(uniforms.height);
+    float pixelCameraX = ndcX * aspectRatio * uniforms.tanHalfFov;
+    float pixelCameraY = ndcY * uniforms.tanHalfFov;
+
+    float3 rayDir = normalize(
+        pixelCameraX * uniforms.cameraRight.xyz +
+        pixelCameraY * uniforms.cameraUp.xyz +
+        uniforms.cameraForward.xyz
+    );
+
+    Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
+    HitRecord hit = TraverseBVH(ray, bvhNodes, triangles);
+
+    float3 outColor = float3(0.08f, 0.10f, 0.14f); // Miss / background color
+    if (hit.hit)
+    {
+        device const GPURTTriangle &tri = triangles[hit.triIndex];
+        device const GPUMaterial &mat = materials[tri.materialIndex];
+
+        if (uniforms.debugMode == 1)
+        {
+            float w = 1.0f - hit.u - hit.v;
+            float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
+            float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : tri.faceNormal.xyz;
+            outColor = normal * 0.5f + 0.5f;
+        }
+        else
+        {
+            outColor = (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
+        }
+    }
+
+    outTexture.write(float4(outColor, 1.0f), gid);
+}

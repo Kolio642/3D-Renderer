@@ -57,6 +57,8 @@ private:
     void RenderRasterFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
     void RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
     SDL_GPUBuffer* CreateStorageBuffer(const void* data, size_t sizeBytes, const char* debugName = nullptr);
+    bool CreateRayTracePipeline();
+    void UpdateRTOutputTexture(Uint32 width, Uint32 height);
 
     // Global light
     app::FragmentUniforms mainLight;
@@ -101,7 +103,18 @@ private:
     SDL_GPUBuffer* rtBVHBuffer      = nullptr;
     uint32_t       rtLightCount     = 0;
 
+      // Ray tracing pipeline, blit, and output texture (under private:)
+    SDL_GPUComputePipeline*  rtComputePipeline = nullptr;
+    SDL_GPUShader*           blitVertexShader = nullptr;
+    SDL_GPUShader*           blitFragmentShader = nullptr;
+    SDL_GPUGraphicsPipeline* rtBlitPipeline = nullptr;
+    SDL_GPUSampler*          rtSampler = nullptr;
 
+    SDL_GPUTexture* rtOutputTexture = nullptr;
+    Uint32          currentRTWidth = 0;
+    Uint32          currentRTHeight = 0;
+
+    int rtDebugMode = 0; // 0 = Flat Albedo, 1 = Normals
 
     // ImGui state
     bool imguiInitialized = false;

@@ -158,6 +158,10 @@ namespace app
         uint32_t height;
         uint32_t lightCount;
         float tanHalfFov;           // std::tan(glm::radians(fov) * 0.5f)
+        uint32_t debugMode;         // 0 = Flat Albedo, 1 = Smooth Normals
+        uint32_t _pad0;
+        uint32_t _pad1;
+        uint32_t _pad2;
     };
     
     struct LoadedMesh

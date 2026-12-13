@@ -16,7 +16,6 @@ public:
                std::atomic<float>& progress);
 
     void Clear();
-    bool Verify(const std::vector<app::RTTriangle> &tris) const;
 
     const std::vector<app::GPUBVHNode>& GetNodes() const {return nodes; }
     const std::vector<uint32_t>& GetSortedIndices() const { return sortedIndices; }

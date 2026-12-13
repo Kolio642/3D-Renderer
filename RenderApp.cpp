@@ -5,6 +5,7 @@
 #include <iostream>
 #include <cstring>
 #include <fstream>
+#include <cmath>
 
 #include <glm/glm.hpp>
 #include <glm/vec3.hpp>
@@ -132,7 +133,7 @@ void RenderApp::UploadRTResources()
         gpuLights.push_back(app::GPUPointLight{});
 
     std::vector<app::GPUBVHNode> uploadNodes = bvhNodes;
-    if(uploadNodes.empty())
+    if (uploadNodes.empty())
         uploadNodes.push_back(app::GPUBVHNode{});
 
     // Upload all storage buffers
@@ -181,6 +182,91 @@ void RenderApp::ReleaseRTResources()
     rtBuffersUploaded = false;
 }
 
+bool RenderApp::CreateRayTracePipeline()
+{
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+
+    rtComputePipeline = ShaderManager::LoadComputePipeline(
+        gpu,
+        "shaders/raytrace.msl",
+        "raytrace_main",
+        1,      // uniform buffers: RTUniforms at [[buffer(0)]]
+        4,      // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4]
+        1,      // readwrite storage textures: outTexture at [[texture(0)]]
+        8, 8, 1 // thereads
+    );
+    if (!rtComputePipeline)
+        return false;
+
+    blitVertexShader = ShaderManager::LoadShader(
+        gpu,
+        "shaders/blit.msl",
+        "blit_vertex",
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        0);
+    blitFragmentShader = ShaderManager::LoadShader(
+        gpu,
+        "shaders/blit.msl",
+        "blit_fragment",
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        1,
+        1);
+    if (!blitVertexShader || !blitFragmentShader)
+        return false;
+
+    SDL_GPUColorTargetDescription colorTargetDesc[1]{};
+    colorTargetDesc[0].format = SDL_GetGPUSwapchainTextureFormat(gpu, ctx.GetWindow());
+    colorTargetDesc[0].blend_state.color_write_mask = 0xF;
+
+    SDL_GPUGraphicsPipelineCreateInfo blitInfo{};
+    blitInfo.vertex_shader = blitVertexShader;
+    blitInfo.fragment_shader = blitFragmentShader;
+    blitInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    blitInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    blitInfo.target_info.num_color_targets = 1;
+    blitInfo.target_info.color_target_descriptions = colorTargetDesc;
+    blitInfo.target_info.has_depth_stencil_target = false;
+
+    rtBlitPipeline = SDL_CreateGPUGraphicsPipeline(gpu, &blitInfo);
+
+    SDL_GPUSamplerCreateInfo samplerInfo{};
+    samplerInfo.min_filter = SDL_GPU_FILTER_NEAREST;
+    samplerInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
+    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+
+    rtSampler = SDL_CreateGPUSampler(gpu, &samplerInfo);
+
+    return rtBlitPipeline != nullptr && rtSampler != nullptr;
+}
+
+void RenderApp::UpdateRTOutputTexture(Uint32 width, Uint32 height)
+{
+    if (width == 0 || height == 0)
+        return;
+
+    if (rtOutputTexture == nullptr || currentRTWidth != width || currentRTHeight != height)
+    {
+        if (rtOutputTexture)
+            SDL_ReleaseGPUTexture(ctx.GetDevice(), rtOutputTexture);
+
+        SDL_GPUTextureCreateInfo texInfo{};
+        texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+        texInfo.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
+        texInfo.width = width;
+        texInfo.height = height;
+        texInfo.layer_count_or_depth = 1;
+        texInfo.num_levels = 1;
+        texInfo.usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+
+        rtOutputTexture = SDL_CreateGPUTexture(ctx.GetDevice(), &texInfo);
+        currentRTWidth = width;
+        currentRTHeight = height;
+    }
+}
+
 bool RenderApp::Initialize()
 {
     if (!ctx.Initialize("3D Renderer", app::WIDTH, app::HEIGHT))
@@ -214,6 +300,8 @@ bool RenderApp::Initialize()
     if (!LoadScene(startIndex))
         return false;
     if (!CreatePipeline())
+        return false;
+    if (!CreateRayTracePipeline())
         return false;
     if (!InitImGui())
         return false;
@@ -546,7 +634,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             }
             ImGui::EndCombo();
         }
-        ImGui::Text("Triangles: %zu | Materials: %zu", scene.GetTriangles().size(), scene.GetMaterials().size());
+        ImGui::Text("Triangles: %zu | Materials: %zu | BVH Nodes: %zu", scene.GetTriangles().size(), scene.GetMaterials().size(), bvh.GetNodes().size());
     }
 
     // Mode selector (placeholder — will be functional in Phase 2)
@@ -561,6 +649,14 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
         ImGui::ProgressBar(bvhProgress.load(), ImVec2(-1.0f, 0.0f), "Building BVH...");
     else if (rtBuffersUploaded)
         ImGui::Text("BVH: Ready");
+
+    if (currentMode == app::RAY_TRACING)
+    {
+        double mrays = (static_cast<double>(currentRTWidth) * currentRTHeight * fps) / 1e6;
+        ImGui::Text("Primary Rays/sec: %.2f M", mrays);
+        const char *debugViews[] = {"Albedo (Flat)", "Normals"};
+        ImGui::Combo("RT Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews));
+    }
 
     ImGui::Separator();
 
@@ -658,7 +754,7 @@ SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes
     bufInfo.props = props;
 
     SDL_GPUBuffer *gpuBuffer = SDL_CreateGPUBuffer(gpu, &bufInfo);
-    if (!props)
+    if (props)
         SDL_DestroyProperties(props);
 
     if (!gpuBuffer)
@@ -720,17 +816,64 @@ SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes
 
 void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture, Uint32 width, Uint32 height)
 {
-    // To Do
-    // Clear to dark teal for debugging
+    if (!rtBuffersUploaded || !rtComputePipeline || !rtBlitPipeline || width == 0 || height == 0)
+        return;
 
-    SDL_GPUColorTargetInfo colorTargetInfo{};
-    colorTargetInfo.texture = swapchainTexture;
-    colorTargetInfo.clear_color = SDL_FColor{0.05f, 0.14f, 0.18f, 1.0f};
-    colorTargetInfo.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTargetInfo.store_op = SDL_GPU_STOREOP_STORE;
+    UpdateRTOutputTexture(width, height);
+    if (!rtOutputTexture)
+        return;
 
-    SDL_GPURenderPass *clearPass = SDL_BeginGPURenderPass(cmdBuf, &colorTargetInfo, 1, nullptr);
-    SDL_EndGPURenderPass(clearPass);
+    app::RTUniforms uniforms{};
+    uniforms.cameraPos = glm::vec4(camera.position, 0.0f);
+    uniforms.cameraForward = glm::vec4(camera.front, 0.0f);
+    uniforms.cameraRight = glm::vec4(camera.right, 0.0f);
+    uniforms.cameraUp = glm::vec4(camera.up, 0.0f);
+    uniforms.width = width;
+    uniforms.height = height;
+    uniforms.lightCount = rtLightCount;
+    uniforms.tanHalfFov = std::tan(glm::radians(camera.fov) * 0.5f);
+    uniforms.debugMode = static_cast<uint32_t>(rtDebugMode);
+
+    // Compute pass: ray generation + BVH traversal -> rtOutputTexture
+    SDL_GPUStorageTextureReadWriteBinding rwTexBinding{};
+    rwTexBinding.texture = rtOutputTexture;
+    rwTexBinding.mip_level = 0;
+    rwTexBinding.layer = 0;
+    rwTexBinding.cycle = true;
+
+    SDL_GPUComputePass *computePass = SDL_BeginGPUComputePass(cmdBuf, &rwTexBinding, 1, nullptr, 0);
+    SDL_BindGPUComputePipeline(computePass, rtComputePipeline);
+    SDL_PushGPUComputeUniformData(cmdBuf, 0, &uniforms, sizeof(uniforms));
+
+    SDL_GPUBuffer *storageBuffers[4] = {
+        rtTriangleBuffer,
+        rtMaterialBuffer,
+        rtLightBuffer,
+        rtBVHBuffer};
+    SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 4);
+
+    Uint32 groupsX = (width + 7) / 8;
+    Uint32 groupsY = (height + 7) / 8;
+    SDL_DispatchGPUCompute(computePass, groupsX, groupsY, 1);
+    SDL_EndGPUComputePass(computePass);
+
+    // 2. Blit pass: fullscreen triangle samples rtOutputTexture -> swapchain
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = swapchainTexture;
+    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass *blitPass = SDL_BeginGPURenderPass(cmdBuf, &colorTarget, 1, nullptr);
+    SDL_BindGPUGraphicsPipeline(blitPass, rtBlitPipeline);
+
+    glm::vec4 blitParams(mainLight.lightParams.y, 0.0f, 0.0f, 0.0f);
+    SDL_PushGPUFragmentUniformData(cmdBuf, 0, &blitParams, sizeof(blitParams));
+
+    SDL_GPUTextureSamplerBinding texBinding{rtOutputTexture, rtSampler};
+    SDL_BindGPUFragmentSamplers(blitPass, 0, &texBinding, 1);
+
+    SDL_DrawGPUPrimitives(blitPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(blitPass);
 }
 
 void RenderApp::RenderRasterFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture, Uint32 width, Uint32 height)
@@ -833,6 +976,19 @@ void RenderApp::Cleanup()
     // Wait for all GPU work to finish before releasing resources
     if (ctx.GetDevice())
         SDL_WaitForGPUIdle(ctx.GetDevice());
+
+     if (rtOutputTexture)
+        SDL_ReleaseGPUTexture(ctx.GetDevice(), rtOutputTexture);
+    if (rtSampler)
+        SDL_ReleaseGPUSampler(ctx.GetDevice(), rtSampler);
+    if (rtBlitPipeline)
+        SDL_ReleaseGPUGraphicsPipeline(ctx.GetDevice(), rtBlitPipeline);
+    if (blitVertexShader)
+        SDL_ReleaseGPUShader(ctx.GetDevice(), blitVertexShader);
+    if (blitFragmentShader)
+        SDL_ReleaseGPUShader(ctx.GetDevice(), blitFragmentShader);
+    if (rtComputePipeline)
+        SDL_ReleaseGPUComputePipeline(ctx.GetDevice(), rtComputePipeline);
 
     // Shutdown ImGui
     if (imguiInitialized)

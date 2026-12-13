@@ -17,6 +17,20 @@ public:
                                      Uint32 numStorageBuffers = 0,
                                      Uint32 numStorageTextures = 0);
 
+    static SDL_GPUComputePipeline* LoadComputePipeline(
+        SDL_GPUDevice* gpu,
+        const std::string &path,
+        const char* entryPoint,
+        Uint32 numUniformBuffers,
+        Uint32 numReadOnlyStorageBuffers,
+        Uint32 numReadWriteStorageTextures,
+        Uint32 threadCountX,
+        Uint32 threadCountY,
+        Uint32 threadCountZ = 1,
+        Uint32 numSamplers = 0,
+        Uint32 numReadOnlyStorageTextures = 0,
+        Uint32 numReadWriteStorageBuffers = 0);
+
 private:
     // Helper to read raw bytes from disk
     static std::vector<char> ReadFile(const std::string& path);

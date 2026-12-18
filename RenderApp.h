@@ -59,6 +59,7 @@ private:
     SDL_GPUBuffer* CreateStorageBuffer(const void* data, size_t sizeBytes, const char* debugName = nullptr);
     bool CreateRayTracePipeline();
     void UpdateRTOutputTexture(Uint32 width, Uint32 height);
+    void UpdateRTLightBuffer();
 
     // Global light
     app::FragmentUniforms mainLight{};
@@ -115,6 +116,9 @@ private:
     Uint32          currentRTHeight = 0;
 
     int rtDebugMode = 0; // 0 = Flat Albedo, 1 = Normals
+    float rtAmbientStrngth = 0.05f;
+    float rtShadowBias = 0.001f;
+    bool rtLightsDirty = false;
 
     // ImGui state
     bool imguiInitialized = false;

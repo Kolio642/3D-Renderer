@@ -59,6 +59,36 @@ void RenderApp::StartBVHBuild()
         bvhBuilding = false; });
 }
 
+void RenderApp::UpdateRTLightBuffer()
+{
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+    if(!gpu)
+        return;
+    
+    if(rtLightBuffer)
+    {
+        SDL_ReleaseGPUBuffer(gpu, rtLightBuffer);
+        rtLightBuffer = nullptr;
+    }
+
+    rtLightCount = static_cast<uint32_t> (pointLights.size());
+    std::vector<app::GPUPointLight> gpuLights;
+    gpuLights.reserve(std::max<size_t>(pointLights.size(), 1));
+    for(const auto &light : pointLights)
+    {
+        app::GPUPointLight gl{};
+        gl.position = glm::vec4(light.position, 0.0f);
+        gl.colorIntensity = glm::vec4(light.color, light.intensity);
+        gpuLights.push_back(gl);
+    }
+    if(gpuLights.empty())
+        gpuLights.push_back(app::GPUPointLight{});
+    
+    rtLightBuffer = CreateStorageBuffer(
+        gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
+    rtLightsDirty = false;
+}
+
 void RenderApp::UploadRTResources()
 {
     ReleaseRTResources();
@@ -117,21 +147,6 @@ void RenderApp::UploadRTResources()
     if (gpuTris.empty())
         gpuTris.push_back(app::GPURTTriangle{});
 
-    // Pack Point Light
-    rtLightCount = static_cast<uint32_t>(pointLights.size());
-    std::vector<app::GPUPointLight> gpuLights;
-    gpuLights.reserve(std::max<size_t>(pointLights.size(), 1));
-    for (const auto &light : pointLights)
-    {
-        app::GPUPointLight gl{};
-        gl.position = glm::vec4(light.position, 0.0f);
-        gl.colorIntensity = glm::vec4(light.color, light.intensity);
-
-        gpuLights.push_back(gl);
-    }
-    if (gpuLights.empty())
-        gpuLights.push_back(app::GPUPointLight{});
-
     std::vector<app::GPUBVHNode> uploadNodes = bvhNodes;
     if (uploadNodes.empty())
         uploadNodes.push_back(app::GPUBVHNode{});
@@ -139,7 +154,7 @@ void RenderApp::UploadRTResources()
     // Upload all storage buffers
     rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
     rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Materials");
-    rtLightBuffer = CreateStorageBuffer(gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
+    UpdateRTLightBuffer();
     rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
     if (!rtTriangleBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer)
@@ -590,6 +605,10 @@ void RenderApp::Run()
         HandleEvents(running);
         if (mouseCaptured || !imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
+
+        if(rtBuffersUploaded && rtLightsDirty)
+            UpdateRTLightBuffer();
+
         RenderFrame();
     }
 }
@@ -656,8 +675,14 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     ImGui::Begin("Renderer Controls");
 
     ImGui::Text("FPS: %.1f", fps);
-    ImGui::Separator();
+    if (currentMode == app::RAY_TRACING)
+    {
+        double mrays = (static_cast<double>(currentRTWidth) * currentRTHeight * fps) / 1e6;
+        ImGui::SameLine();
+        ImGui::Text("| %.2f M rays/s", mrays);
+    }
 
+    ImGui::SeparatorText("Scene");
     if (!availableScenes.empty() && currentSceneIndex >= 0)
     {
         const char *preview = availableScenes[currentSceneIndex].displayName.c_str();
@@ -673,56 +698,92 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             }
             ImGui::EndCombo();
         }
-        ImGui::Text("Triangles: %zu | Materials: %zu | BVH Nodes: %zu", scene.GetTriangles().size(), scene.GetMaterials().size(), bvh.GetNodeCount());
+        ImGui::Text("Tris: %zu | Mats: %zu | BVH Nodes: %zu",
+                    scene.GetTriangles().size(), scene.GetMaterials().size(), bvh.GetNodeCount());
     }
 
+    ImGui::SeparatorText("Renderer");
     int modeChoice = wantsRayTracing ? 1 : 0;
-    ImGui::Text("Render Mode");
     if (ImGui::RadioButton("Rasterization", &modeChoice, 0))
         wantsRayTracing = false;
     ImGui::SameLine();
     if (ImGui::RadioButton("Ray Tracing", &modeChoice, 1))
         wantsRayTracing = true;
+
     if (bvhBuilding)
         ImGui::ProgressBar(bvhProgress.load(), ImVec2(-1.0f, 0.0f), "Building BVH...");
     else if (rtBuffersUploaded)
-        ImGui::Text("BVH: Ready");
+        ImGui::TextDisabled("BVH: Ready");
 
     if (currentMode == app::RAY_TRACING)
     {
-        double mrays = (static_cast<double>(currentRTWidth) * currentRTHeight * fps) / 1e6;
-        ImGui::Text("Primary Rays/sec: %.2f M", mrays);
-        const char *debugViews[] = {"Albedo (Flat)", "Normals"};
-        ImGui::Combo("RT Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews));
-    }
-
-    ImGui::Separator();
-
-    if (currentMode == app::RASTERIZATION)
-    {
-        bool isPointLight = mainLight.lightPosition.w > 0.5f;
-        if (ImGui::Checkbox("Point Light", &isPointLight))
-            mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
-
-        if (isPointLight)
-            ImGui::SliderFloat3("Light Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
-        else
-            ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
-
-        ImGui::ColorEdit3("Light Colour", &mainLight.lightColor.x);
-        ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
-        ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
+        const char *debugViews[] = {"Lit (Shadows)", "Albedo (Flat)", "Normals"};
+        ImGui::Combo("Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews));
+        ImGui::SliderFloat("Shadow Bias", &rtShadowBias, 0.0f, 0.02f, "%.4f");
     }
 
     bool toneMap = mainLight.lightParams.y > 0.5f;
     if (ImGui::Checkbox("Tone Map + Gamma", &toneMap))
         mainLight.lightParams.y = toneMap ? 1.0f : 0.0f;
 
-    ImGui::Separator();
+    ImGui::SeparatorText("Lighting");
+    if (currentMode == app::RASTERIZATION)
+    {
+        ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
 
-    // Camera info
+        bool isPointLight = mainLight.lightPosition.w > 0.5f;
+        if (ImGui::Checkbox("Point Light", &isPointLight))
+            mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
+
+        if (isPointLight)
+            ImGui::SliderFloat3("Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
+        else
+            ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
+
+        ImGui::ColorEdit3("Colour", &mainLight.lightColor.x);
+        ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
+    }
+    else
+    {
+        ImGui::SliderFloat("Ambient", &rtAmbientStrngth, 0.0f, 0.5f);
+
+        ImGui::Text("Point Lights: %zu", pointLights.size());
+        ImGui::SameLine();
+        if (ImGui::Button("+ Add Light"))
+        {
+            pointLights.push_back({glm::vec3(0.0f, 0.5f, 0.0f), glm::vec3(1.0f), 1.5f});
+            rtLightsDirty = true;
+        }
+
+        for (size_t i = 0; i < pointLights.size(); i++)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            std::string header = "Light " + std::to_string(i);
+            if (ImGui::TreeNodeEx(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                if (ImGui::DragFloat3("Position", &pointLights[i].position.x, 0.02f, -3.0f, 3.0f))
+                    rtLightsDirty = true;
+                if (ImGui::ColorEdit3("Colour", &pointLights[i].color.x))
+                    rtLightsDirty = true;
+                if (ImGui::SliderFloat("Intensity", &pointLights[i].intensity, 0.0f, 20.0f))
+                    rtLightsDirty = true;
+                if (ImGui::Button("Remove"))
+                {
+                    pointLights.erase(pointLights.begin() + static_cast<ptrdiff_t>(i));
+                    rtLightsDirty = true;
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::SeparatorText("Camera");
     glm::vec3 camPos = camera.position;
-    ImGui::Text("Camera Position: (%.2f, %.2f, %.2f)", camPos.x, camPos.y, camPos.z);
+    ImGui::Text("Position: (%.2f, %.2f, %.2f)", camPos.x, camPos.y, camPos.z);
     if (ImGui::Button("Reset Camera"))
         camera = Camera(glm::vec3(0.0f, app::CAMERA_HEIGHT, app::CAMERA_DISTANCE));
 
@@ -873,6 +934,8 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
     uniforms.lightCount = rtLightCount;
     uniforms.tanHalfFov = std::tan(glm::radians(camera.fov) * 0.5f);
     uniforms.debugMode = static_cast<uint32_t>(rtDebugMode);
+    uniforms.ambientStrength = rtAmbientStrngth;
+    uniforms.shadowBias = rtShadowBias;
 
     // Compute pass: ray generation + BVH traversal -> rtOutputTexture
     SDL_GPUStorageTextureReadWriteBinding rwTexBinding{};

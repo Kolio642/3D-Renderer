@@ -588,7 +588,7 @@ void RenderApp::Run()
             currentMode = app::RASTERIZATION;
 
         HandleEvents(running);
-        if (!imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
+        if (mouseCaptured || !imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
         RenderFrame();
     }
@@ -596,14 +596,25 @@ void RenderApp::Run()
 
 void RenderApp::HandleEvents(bool &running)
 {
+    auto setMouseCaptured = [this](bool captured)
+    {
+        mouseCaptured = captured;
+        SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), captured);
+        if (imguiInitialized)
+        {
+            ImGuiIO &io = ImGui::GetIO();
+            if (captured)
+                io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+            else
+                io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        }
+    };
+
     SDL_Event event;
     while (SDL_PollEvent(&event))
     {
-        bool isMouseEvent = (event.type == SDL_EVENT_MOUSE_MOTION ||
-                             event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-                             event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-                             event.type == SDL_EVENT_MOUSE_WHEEL);
-        if (imguiInitialized && !(mouseCaptured && isMouseEvent))
+        // Always feed events to ImGui so button release state never gets stuck
+        if (imguiInitialized)
             ImGui_ImplSDL3_ProcessEvent(&event);
 
         if (event.type == SDL_EVENT_QUIT)
@@ -612,23 +623,20 @@ void RenderApp::HandleEvents(bool &running)
         }
         else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
         {
-            mouseCaptured = false;
-            SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), false);
+            if (mouseCaptured)
+                setMouseCaptured(false);
         }
         else if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE)
         {
-            mouseCaptured = false;
-            SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), false);
+            if (mouseCaptured)
+                setMouseCaptured(false);
         }
         else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
         {
             // Only capture mouse if ImGui doesn't want it
             bool imguiWantsMouse = imguiInitialized && ImGui::GetIO().WantCaptureMouse;
             if (!mouseCaptured && !imguiWantsMouse)
-            {
-                mouseCaptured = true;
-                SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), true);
-            }
+                setMouseCaptured(true);
         }
         else if (event.type == SDL_EVENT_MOUSE_MOTION && mouseCaptured)
         {

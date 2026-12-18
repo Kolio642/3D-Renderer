@@ -142,6 +142,14 @@ void RenderApp::UploadRTResources()
     rtLightBuffer = CreateStorageBuffer(gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
     rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
+    if (!rtTriangleBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer)
+    {
+        ReleaseRTResources();
+        return;
+    }
+
+    rtBuffersUploaded = true;
+
     std::cout << "[RT Upload] Tris: " << cpuTris.size()
               << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B)"
               << " | Mats: " << cpuMats.size()
@@ -325,6 +333,7 @@ bool RenderApp::InitImGui()
     if (!ImGui_ImplSDL3_InitForSDLGPU(ctx.GetWindow()))
     {
         std::cerr << "Failed to initialize ImGui SDL3 backend!\n";
+        ImGui::DestroyContext();
         return false;
     }
 
@@ -337,6 +346,8 @@ bool RenderApp::InitImGui()
     if (!ImGui_ImplSDLGPU3_Init(&gpuInitInfo))
     {
         std::cerr << "Failed to initialize ImGui SDL GPU3 backend!\n";
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
         return false;
     }
 
@@ -350,19 +361,23 @@ void RenderApp::DiscoverScenes()
     namespace fs = std::filesystem;
     availableScenes.clear();
 
-    if (!fs::exists("resources"))
+    std::error_code ec;
+    if (!fs::exists("resources", ec) || ec)
         return;
 
-    for (const auto &entry : fs::recursive_directory_iterator("resources"))
+    fs::recursive_directory_iterator it("resources", fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec))
     {
-        if (!entry.is_regular_file() || entry.path().extension() != ".obj")
+        const auto &entry = *it;
+        if (!entry.is_regular_file(ec) || entry.path().extension() != ".obj")
             continue;
 
         app::SceneEntry sceneEntry{};
         sceneEntry.objPath = entry.path().generic_string();
         fs::path parent = entry.path().parent_path();
         sceneEntry.mtlDir = parent.empty() ? "" : (parent.generic_string() + "/");
-        sceneEntry.displayName = fs::relative(entry.path(), "resources").generic_string();
+        sceneEntry.displayName = fs::relative(entry.path(), "resources", ec).generic_string();
         availableScenes.push_back(sceneEntry);
     }
 
@@ -382,7 +397,12 @@ bool RenderApp::LoadScene(int index)
 
     if (mesh.vertices.empty())
     {
-        std::cerr << "Failed to load mesh or mesh has no vertices" << entry.objPath << '\n';
+        if (ctx.GetDevice())
+        {
+            for (SDL_GPUTexture *tex : mesh.textures)
+                if (tex) SDL_ReleaseGPUTexture(ctx.GetDevice(), tex);
+        }
+        std::cerr << "Failed to load mesh or mesh has no vertices: " << entry.objPath << '\n';
         return false;
     }
 
@@ -472,7 +492,7 @@ bool RenderApp::CreatePipeline()
         return false;
 
     SDL_GPUVertexBufferDescription vertexBufferDesc[1] = {
-        {0, sizeof(app::Vertex)}};
+        {0, sizeof(app::Vertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0}};
 
     SDL_GPUVertexAttribute vertexAttributes[5] = {
         {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(app::Vertex, position)},
@@ -498,7 +518,7 @@ bool RenderApp::CreatePipeline()
     pipelineInfo.target_info.num_color_targets = 1;
     pipelineInfo.target_info.color_target_descriptions = colorTargetDesc;
 
-    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.depth_stencil_state.enable_depth_test = true;
     pipelineInfo.depth_stencil_state.enable_depth_write = true;
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
@@ -526,17 +546,18 @@ void RenderApp::Run()
 {
 
     bool running = true;
-    lastFrameTime = SDL_GetTicks();
+    lastFrameTime = SDL_GetTicksNS();
 
     while (running)
     {
-        Uint64 currentTime = SDL_GetTicks();
-        float deltaTime = (currentTime - lastFrameTime) / 1000.0f;
+        Uint64 currentTime = SDL_GetTicksNS();
+        float rawDelta = static_cast<float>(currentTime - lastFrameTime) / 1e9f;
+        float deltaTime = std::min(rawDelta, 0.1f);
         lastFrameTime = currentTime;
 
         // FPS counter
         frameCount++;
-        fpsUpdateTimer += deltaTime;
+        fpsUpdateTimer += rawDelta;
         if (fpsUpdateTimer >= 0.5f)
         {
             fps = frameCount / fpsUpdateTimer;
@@ -548,6 +569,7 @@ void RenderApp::Run()
         {
             LoadScene(pendingSceneIndex);
             pendingSceneIndex = -1;
+            lastFrameTime = SDL_GetTicksNS();
         }
 
         if (bvhReady && !rtBuffersUploaded)
@@ -557,7 +579,7 @@ void RenderApp::Run()
 
             bvhBuilding = false;
             UploadRTResources();
-            rtBuffersUploaded = true;
+            bvhReady = false;
         }
 
         if (wantsRayTracing && rtBuffersUploaded)
@@ -577,13 +599,21 @@ void RenderApp::HandleEvents(bool &running)
     SDL_Event event;
     while (SDL_PollEvent(&event))
     {
-        // Let ImGui process events first
-        if (imguiInitialized)
+        bool isMouseEvent = (event.type == SDL_EVENT_MOUSE_MOTION ||
+                             event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                             event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                             event.type == SDL_EVENT_MOUSE_WHEEL);
+        if (imguiInitialized && !(mouseCaptured && isMouseEvent))
             ImGui_ImplSDL3_ProcessEvent(&event);
 
         if (event.type == SDL_EVENT_QUIT)
         {
             running = false;
+        }
+        else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+        {
+            mouseCaptured = false;
+            SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), false);
         }
         else if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE)
         {
@@ -593,7 +623,8 @@ void RenderApp::HandleEvents(bool &running)
         else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT)
         {
             // Only capture mouse if ImGui doesn't want it
-            if (!mouseCaptured && !ImGui::GetIO().WantCaptureMouse)
+            bool imguiWantsMouse = imguiInitialized && ImGui::GetIO().WantCaptureMouse;
+            if (!mouseCaptured && !imguiWantsMouse)
             {
                 mouseCaptured = true;
                 SDL_SetWindowRelativeMouseMode(ctx.GetWindow(), true);
@@ -634,10 +665,9 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             }
             ImGui::EndCombo();
         }
-        ImGui::Text("Triangles: %zu | Materials: %zu | BVH Nodes: %zu", scene.GetTriangles().size(), scene.GetMaterials().size(), bvh.GetNodes().size());
+        ImGui::Text("Triangles: %zu | Materials: %zu | BVH Nodes: %zu", scene.GetTriangles().size(), scene.GetMaterials().size(), bvh.GetNodeCount());
     }
 
-    // Mode selector (placeholder — will be functional in Phase 2)
     int modeChoice = wantsRayTracing ? 1 : 0;
     ImGui::Text("Render Mode");
     if (ImGui::RadioButton("Rasterization", &modeChoice, 0))
@@ -660,19 +690,21 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
 
     ImGui::Separator();
 
-    // Light controls
-    bool isPointLight = mainLight.lightPosition.w > 0.5f;
-    if (ImGui::Checkbox("Point Light", &isPointLight))
-        mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
+    if (currentMode == app::RASTERIZATION)
+    {
+        bool isPointLight = mainLight.lightPosition.w > 0.5f;
+        if (ImGui::Checkbox("Point Light", &isPointLight))
+            mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
 
-    if (isPointLight)
-        ImGui::SliderFloat3("Light Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
-    else
-        ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
+        if (isPointLight)
+            ImGui::SliderFloat3("Light Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
+        else
+            ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
 
-    ImGui::ColorEdit3("Light Colour", &mainLight.lightColor.x);
-    ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
-    ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
+        ImGui::ColorEdit3("Light Colour", &mainLight.lightColor.x);
+        ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
+        ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
+    }
 
     bool toneMap = mainLight.lightParams.y > 0.5f;
     if (ImGui::Checkbox("Tone Map + Gamma", &toneMap))
@@ -878,7 +910,12 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
 
 void RenderApp::RenderRasterFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchainTexture, Uint32 width, Uint32 height)
 {
+    if (width == 0 || height == 0 || !pipeline || !scene.GetVertexBuffer() || !scene.GetIndexBuffer())
+        return;
+
     UpdateDepthTexture(width, height);
+    if (!depthTexture)
+        return;
 
     float aspect = height > 0 ? (float)width / (float)height : 1.0f;
 
@@ -973,22 +1010,47 @@ void RenderApp::Cleanup()
     // Release the BVH thread
     StopBVHBuild();
 
-    // Wait for all GPU work to finish before releasing resources
-    if (ctx.GetDevice())
-        SDL_WaitForGPUIdle(ctx.GetDevice());
+    SDL_GPUDevice *gpu = ctx.GetDevice();
 
-     if (rtOutputTexture)
-        SDL_ReleaseGPUTexture(ctx.GetDevice(), rtOutputTexture);
-    if (rtSampler)
-        SDL_ReleaseGPUSampler(ctx.GetDevice(), rtSampler);
-    if (rtBlitPipeline)
-        SDL_ReleaseGPUGraphicsPipeline(ctx.GetDevice(), rtBlitPipeline);
-    if (blitVertexShader)
-        SDL_ReleaseGPUShader(ctx.GetDevice(), blitVertexShader);
-    if (blitFragmentShader)
-        SDL_ReleaseGPUShader(ctx.GetDevice(), blitFragmentShader);
-    if (rtComputePipeline)
-        SDL_ReleaseGPUComputePipeline(ctx.GetDevice(), rtComputePipeline);
+    // Wait for all GPU work to finish before releasing resources
+    if (gpu)
+        SDL_WaitForGPUIdle(gpu);
+
+    scene.Clear();
+
+    if (gpu)
+    {
+        if (rtOutputTexture)
+        {
+            SDL_ReleaseGPUTexture(gpu, rtOutputTexture);
+            rtOutputTexture = nullptr;
+        }
+        if (rtSampler)
+        {
+            SDL_ReleaseGPUSampler(gpu, rtSampler);
+            rtSampler = nullptr;
+        }
+        if (rtBlitPipeline)
+        {
+            SDL_ReleaseGPUGraphicsPipeline(gpu, rtBlitPipeline);
+            rtBlitPipeline = nullptr;
+        }
+        if (blitVertexShader)
+        {
+            SDL_ReleaseGPUShader(gpu, blitVertexShader);
+            blitVertexShader = nullptr;
+        }
+        if (blitFragmentShader)
+        {
+            SDL_ReleaseGPUShader(gpu, blitFragmentShader);
+            blitFragmentShader = nullptr;
+        }
+        if (rtComputePipeline)
+        {
+            SDL_ReleaseGPUComputePipeline(gpu, rtComputePipeline);
+            rtComputePipeline = nullptr;
+        }
+    }
 
     // Shutdown ImGui
     if (imguiInitialized)
@@ -1001,14 +1063,32 @@ void RenderApp::Cleanup()
 
     ReleaseRTResources();
 
-    if (sampler)
-        SDL_ReleaseGPUSampler(ctx.GetDevice(), sampler);
-    if (depthTexture)
-        SDL_ReleaseGPUTexture(ctx.GetDevice(), depthTexture);
-    if (pipeline)
-        SDL_ReleaseGPUGraphicsPipeline(ctx.GetDevice(), pipeline);
-    if (vertexShader)
-        SDL_ReleaseGPUShader(ctx.GetDevice(), vertexShader);
-    if (fragmentShader)
-        SDL_ReleaseGPUShader(ctx.GetDevice(), fragmentShader);
+    if (gpu)
+    {
+        if (sampler)
+        {
+            SDL_ReleaseGPUSampler(gpu, sampler);
+            sampler = nullptr;
+        }
+        if (depthTexture)
+        {
+            SDL_ReleaseGPUTexture(gpu, depthTexture);
+            depthTexture = nullptr;
+        }
+        if (pipeline)
+        {
+            SDL_ReleaseGPUGraphicsPipeline(gpu, pipeline);
+            pipeline = nullptr;
+        }
+        if (vertexShader)
+        {
+            SDL_ReleaseGPUShader(gpu, vertexShader);
+            vertexShader = nullptr;
+        }
+        if (fragmentShader)
+        {
+            SDL_ReleaseGPUShader(gpu, fragmentShader);
+            fragmentShader = nullptr;
+        }
+    }
 }

@@ -12,10 +12,21 @@ std::vector<char> ShaderManager::ReadFile(const std::string &path)
         return {};
     }
 
-    size_t fileSize = static_cast<size_t>(file.tellg());
+    std::streampos endPos = file.tellg();
+    if (endPos < 0)
+    {
+        std::cerr << "Failed to determine shader file size: " << path << '\n';
+        return {};
+    }
+
+    size_t fileSize = static_cast<size_t>(endPos);
     std::vector<char> buffer(fileSize + 1);
     file.seekg(0);
-    file.read(buffer.data(), fileSize);
+    if (fileSize > 0 && !file.read(buffer.data(), static_cast<std::streamsize>(fileSize)))
+    {
+        std::cerr << "Failed to read shader file: " << path << '\n';
+        return {};
+    }
     buffer[fileSize] = '\0';
 
     return buffer;

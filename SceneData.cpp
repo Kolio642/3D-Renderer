@@ -7,16 +7,23 @@
 
 #include <glm/glm.hpp>
 
-void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
+void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
 {
     Clear();
     this->gpu = gpu;
 
-    if(!gpu || mesh.indices.empty())
+    if (!gpu || mesh.indices.empty())
+    {
+        if (gpu)
+        {
+            for (SDL_GPUTexture *tex : mesh.textures)
+                if (tex) SDL_ReleaseGPUTexture(gpu, tex);
+        }
+        mesh.textures.clear();
         return;
+    }
 
     // 1. Create the FallBackTexture
-
     SDL_GPUTextureCreateInfo fallbackInfo{};
     fallbackInfo.type = SDL_GPU_TEXTURETYPE_2D;
     fallbackInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -27,16 +34,25 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
     fallbackInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
     fallBackTexture = SDL_CreateGPUTexture(gpu, &fallbackInfo);
 
-    SDL_GPUTransferBufferCreateInfo fallbackTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, 4};
+    SDL_GPUTransferBufferCreateInfo fallbackTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, 4, 0};
     SDL_GPUTransferBuffer *fallbackTransfer = SDL_CreateGPUTransferBuffer(gpu, &fallbackTransferInfo);
+    void *map = fallbackTransfer ? SDL_MapGPUTransferBuffer(gpu, fallbackTransfer, false) : nullptr;
+    SDL_GPUCommandBuffer *fallbackCmd = (fallBackTexture && map) ? SDL_AcquireGPUCommandBuffer(gpu) : nullptr;
+    if (!fallBackTexture || !fallbackTransfer || !map || !fallbackCmd)
+    {
+        if (map) SDL_UnmapGPUTransferBuffer(gpu, fallbackTransfer);
+        if (fallbackTransfer) SDL_ReleaseGPUTransferBuffer(gpu, fallbackTransfer);
+        for (SDL_GPUTexture *tex : mesh.textures)
+            if (tex) SDL_ReleaseGPUTexture(gpu, tex);
+        mesh.textures.clear();
+        Clear();
+        return;
+    }
 
-    // 4 bytes: R=255, G=255, B=255, A=255 (Solid White)
     Uint8 whitePixel[4] = {255, 255, 255, 255};
-    void *map = SDL_MapGPUTransferBuffer(gpu, fallbackTransfer, false);
     std::memcpy(map, whitePixel, 4);
     SDL_UnmapGPUTransferBuffer(gpu, fallbackTransfer);
 
-    SDL_GPUCommandBuffer *fallbackCmd = SDL_AcquireGPUCommandBuffer(gpu);
     SDL_GPUCopyPass *fallbackCopy = SDL_BeginGPUCopyPass(fallbackCmd);
 
     SDL_GPUTextureTransferInfo fallbackSource{};
@@ -90,32 +106,44 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, const app::LoadedMesh &mesh)
     uint32_t vertexCount = static_cast<uint32_t>(mesh.vertices.size());
     size_t vertexBufferSize = vertexCount * sizeof(app::Vertex);
 
-    SDL_GPUBufferCreateInfo vertexBufferInfo{SDL_GPU_BUFFERUSAGE_VERTEX, (Uint32)vertexBufferSize};
+    SDL_GPUBufferCreateInfo vertexBufferInfo{SDL_GPU_BUFFERUSAGE_VERTEX, (Uint32)vertexBufferSize, 0};
     vertexBuffer = SDL_CreateGPUBuffer(gpu, &vertexBufferInfo);
 
-    SDL_GPUTransferBufferCreateInfo vertexTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)vertexBufferSize};
+    SDL_GPUTransferBufferCreateInfo vertexTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)vertexBufferSize, 0};
     SDL_GPUTransferBuffer *vertexTransferBuffer = SDL_CreateGPUTransferBuffer(gpu, &vertexTransferInfo);
-
-    void *vertexMapPtr = SDL_MapGPUTransferBuffer(gpu, vertexTransferBuffer, false);
-    std::memcpy(vertexMapPtr, mesh.vertices.data(), vertexBufferSize);
-    SDL_UnmapGPUTransferBuffer(gpu, vertexTransferBuffer);
+    void *vertexMapPtr = vertexTransferBuffer ? SDL_MapGPUTransferBuffer(gpu, vertexTransferBuffer, false) : nullptr;
 
     // 4. Index Buffer setup
     uint32_t indexCount = static_cast<uint32_t>(mesh.indices.size());
     size_t indexBufferSize = indexCount * sizeof(Uint32);
 
-    SDL_GPUBufferCreateInfo indexBufferInfo{SDL_GPU_BUFFERUSAGE_INDEX, (Uint32)indexBufferSize};
+    SDL_GPUBufferCreateInfo indexBufferInfo{SDL_GPU_BUFFERUSAGE_INDEX, (Uint32)indexBufferSize, 0};
     indexBuffer = SDL_CreateGPUBuffer(gpu, &indexBufferInfo);
 
-    SDL_GPUTransferBufferCreateInfo indicesTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)indexBufferSize};
+    SDL_GPUTransferBufferCreateInfo indicesTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)indexBufferSize, 0};
     SDL_GPUTransferBuffer *indicesTransferBuffer = SDL_CreateGPUTransferBuffer(gpu, &indicesTransferInfo);
+    void *indicesMapPtr = indicesTransferBuffer ? SDL_MapGPUTransferBuffer(gpu, indicesTransferBuffer, false) : nullptr;
 
-    void *indicesMapPtr = SDL_MapGPUTransferBuffer(gpu, indicesTransferBuffer, false);
+    SDL_GPUCommandBuffer *uploadCmdBuf = (vertexBuffer && vertexMapPtr && indexBuffer && indicesMapPtr)
+                                             ? SDL_AcquireGPUCommandBuffer(gpu)
+                                             : nullptr;
+    if (!uploadCmdBuf)
+    {
+        if (vertexMapPtr) SDL_UnmapGPUTransferBuffer(gpu, vertexTransferBuffer);
+        if (indicesMapPtr) SDL_UnmapGPUTransferBuffer(gpu, indicesTransferBuffer);
+        if (vertexTransferBuffer) SDL_ReleaseGPUTransferBuffer(gpu, vertexTransferBuffer);
+        if (indicesTransferBuffer) SDL_ReleaseGPUTransferBuffer(gpu, indicesTransferBuffer);
+        Clear();
+        return;
+    }
+
+    std::memcpy(vertexMapPtr, mesh.vertices.data(), vertexBufferSize);
+    SDL_UnmapGPUTransferBuffer(gpu, vertexTransferBuffer);
+
     std::memcpy(indicesMapPtr, mesh.indices.data(), indexBufferSize);
     SDL_UnmapGPUTransferBuffer(gpu, indicesTransferBuffer);
 
     // 5. Upload both Buffers to GPU
-    SDL_GPUCommandBuffer *uploadCmdBuf = SDL_AcquireGPUCommandBuffer(gpu);
     SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(uploadCmdBuf);
 
     SDL_GPUTransferBufferLocation vertexSource = {vertexTransferBuffer, 0};
@@ -168,6 +196,7 @@ void SceneData::Clear()
     subMeshes.clear();
     rtTriangles.clear();
     rtMaterials.clear();
+    this->gpu = nullptr;
 }
 
 SceneData::~SceneData()
@@ -192,7 +221,7 @@ const std::vector<app::SubMesh> &SceneData::GetSubMeshes() const
 
 SDL_GPUTexture *SceneData::GetTexture(int materialId) const
 {
-    if (materialId >= 0 && materialId < textures.size() && textures[materialId] != nullptr)
+    if (materialId >= 0 && static_cast<size_t>(materialId) < textures.size() && textures[materialId] != nullptr)
         return textures[materialId];
     
     return fallBackTexture;

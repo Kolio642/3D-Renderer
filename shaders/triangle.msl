@@ -64,6 +64,10 @@ fragment float4 fragment_main(RasterizerData in [[stage_in]],
     float3 N = normLen > 1e-6f ? (in.normal / normLen) : float3(0.0f, 1.0f, 0.0f);
 
     float4 texColor = diffuseTex.sample(texSampler, in.uv);
+    if (lightData.lightParams.y > 0.5f)
+    {
+        texColor.rgb = pow(max(texColor.rgb, 0.0f), float3(2.2f));
+    }
     float3 baseColor = in.color * texColor.rgb;
 
     float ambientStrength = lightData.lightParams.x;

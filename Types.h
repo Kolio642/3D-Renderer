@@ -17,7 +17,6 @@ namespace app
     const int HEIGHT = 800;
     const float CAMERA_DISTANCE = 3.6f;
     const float CAMERA_HEIGHT = 0.0f;
-    const float WORLD_SPIN_SPEED = 0.6f;
     const float CAMERA_SPEED = 1.5f;
     const float MOUSE_SENSITIVITY = 0.1f;
 
@@ -172,4 +171,10 @@ namespace app
         std::vector<SDL_GPUTexture *> textures;
         std::vector<RTMaterial> materials;
     };
+
+    static_assert(sizeof(GPURTTriangle) == 128, "GPURTTriangle must match raytrace.msl");
+    static_assert(sizeof(GPUMaterial) == 48, "GPUMaterial must match raytrace.msl");
+    static_assert(sizeof(GPUPointLight) == 32, "GPUPointLight must match raytrace.msl");
+    static_assert(sizeof(GPUBVHNode) == 48, "GPUBVHNode must match raytrace.msl");
+    static_assert(sizeof(RTUniforms) == 96, "RTUniforms must match raytrace.msl");
 }

@@ -9,7 +9,7 @@
 class SceneData 
 {
 public:
-    void UploadMesh(SDL_GPUDevice* gpu, const app::LoadedMesh& mesh);
+    void UploadMesh(SDL_GPUDevice* gpu, app::LoadedMesh&& mesh);
     void Clear();
     ~SceneData();
 

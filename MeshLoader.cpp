@@ -16,6 +16,8 @@
 
 #include <glm/glm.hpp>
 
+namespace
+{
 struct VertexKey
 {
     tinyobj::index_t idx;
@@ -23,16 +25,23 @@ struct VertexKey
     int nx, ny, nz; // Quantized fallback normal when OBJ lacks vn
 };
 
-// Custom Hasher for VertexKey as a map key
+inline void HashCombine(size_t &seed, size_t v)
+{
+    seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+}
+
 struct VertexKeyHasher
 {
     size_t operator()(const VertexKey &key) const
     {
-        size_t h = ((size_t)key.idx.normal_index) ^
-                   ((size_t)key.idx.texcoord_index << 1) ^
-                   ((size_t)key.idx.vertex_index << 2) ^
-                   ((size_t)key.material_id << 3);
-        h ^= ((size_t)key.nx * 73856093u) ^ ((size_t)key.ny * 19349663u) ^ ((size_t)key.nz * 83492791u);
+        size_t h = 0;
+        HashCombine(h, std::hash<int>{}(key.idx.vertex_index));
+        HashCombine(h, std::hash<int>{}(key.idx.normal_index));
+        HashCombine(h, std::hash<int>{}(key.idx.texcoord_index));
+        HashCombine(h, std::hash<int>{}(key.material_id));
+        HashCombine(h, std::hash<int>{}(key.nx));
+        HashCombine(h, std::hash<int>{}(key.ny));
+        HashCombine(h, std::hash<int>{}(key.nz));
         return h;
     }
 };
@@ -48,6 +57,7 @@ struct VertexKeyEqual
                a.nx == b.nx && a.ny == b.ny && a.nz == b.nz;
     }
 };
+}
 
 app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                               const std::string& objPath,
@@ -122,6 +132,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     glm::vec3 maxBounds(std::numeric_limits<float>::lowest());
 
     std::unordered_map<VertexKey, Uint32, VertexKeyHasher, VertexKeyEqual> uniqueVertices;
+    uniqueVertices.reserve(attrib.vertices.size() / 3);
 
     int defaultMaterialId = -1;
 
@@ -160,7 +171,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
             glm::vec3 matEmission = glm::vec3(0.0f, 0.0f, 0.0f);
             if (material_id >= 0 && material_id < static_cast<int>(materials.size()))
             {
-                if (materials[material_id].diffuse_texname.empty())
+                if (materials[material_id].diffuse_texname.empty() || result.textures[material_id] == nullptr)
                 {
                     matColor = glm::vec3(
                         materials[material_id].diffuse[0],
@@ -171,6 +182,10 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                     materials[material_id].emission[0],
                     materials[material_id].emission[1],
                     materials[material_id].emission[2]);
+            }
+            else if (material_id == defaultMaterialId)
+            {
+                matColor = result.materials[defaultMaterialId].albedo;
             }
 
             // Compute geometric face normal as fallback when the OBJ lacks vertex normals
@@ -279,7 +294,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     glm::vec3 center = (minBounds + maxBounds) * 0.5f;
     glm::vec3 extents = maxBounds - minBounds;
     float maxExtent = std::max({extents.x, extents.y, extents.z});
-    float scale = 2.0f / maxExtent;
+    float scale = (maxExtent > 1e-8f) ? (2.0f / maxExtent) : 1.0f;
 
     for (auto &v : vertices)
     {
@@ -304,9 +319,15 @@ SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
         return nullptr;
     }
 
-    Uint32 imageSize = width * height * 4;
+    if (!gpu || width <= 0 || height <= 0)
+    {
+        stbi_image_free(pixels);
+        return nullptr;
+    }
 
-    // Crete the GPU Texture
+    Uint32 imageSize = static_cast<Uint32>(width) * static_cast<Uint32>(height) * 4u;
+
+    // Create the GPU Texture
     SDL_GPUTextureCreateInfo texInfo{};
     texInfo.type = SDL_GPU_TEXTURETYPE_2D;
     texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -318,17 +339,24 @@ SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
     SDL_GPUTexture *texture = SDL_CreateGPUTexture(gpu, &texInfo);
 
     // Create Transfer Buffer and Copy Pixels
-    SDL_GPUTransferBufferCreateInfo transferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, imageSize};
+    SDL_GPUTransferBufferCreateInfo transferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, imageSize, 0};
     SDL_GPUTransferBuffer *transferBuffer = SDL_CreateGPUTransferBuffer(gpu, &transferInfo);
+    void *mapped = transferBuffer ? SDL_MapGPUTransferBuffer(gpu, transferBuffer, false) : nullptr;
+    SDL_GPUCommandBuffer *cmd = (texture && mapped) ? SDL_AcquireGPUCommandBuffer(gpu) : nullptr;
+    if (!cmd)
+    {
+        if (mapped) SDL_UnmapGPUTransferBuffer(gpu, transferBuffer);
+        if (transferBuffer) SDL_ReleaseGPUTransferBuffer(gpu, transferBuffer);
+        if (texture) SDL_ReleaseGPUTexture(gpu, texture);
+        stbi_image_free(pixels);
+        return nullptr;
+    }
 
-    // Map the buffer, copy the pixels, and free the CPU memory
-    void *mapped = SDL_MapGPUTransferBuffer(gpu, transferBuffer, false);
     std::memcpy(mapped, pixels, imageSize);
     SDL_UnmapGPUTransferBuffer(gpu, transferBuffer);
     stbi_image_free(pixels);
 
     // Upload to GPU texture using a copy pass
-    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
     SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(cmd);
 
     SDL_GPUTextureTransferInfo source{};

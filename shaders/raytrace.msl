@@ -203,18 +203,21 @@ HitRecord TraverseBVH(Ray ray,
             bool hitLeft  = (left > 0)  && IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,  bvhNodes[left].boundsMax.xyz,  closest.t, tLeft);
             bool hitRight = (right > 0) && IntersectAABB(ray, bvhNodes[right].boundsMin.xyz, bvhNodes[right].boundsMax.xyz, closest.t, tRight);
 
-            if (hitLeft && hitRight && stackPtr <= 62)
+            if (hitLeft && hitRight)
             {
                 // Push farther child first so the nearer child is popped first
-                if (tLeft < tRight)
+                int nearChild = (tLeft < tRight) ? left : right;
+                float tNear   = (tLeft < tRight) ? tLeft : tRight;
+                int farChild  = (tLeft < tRight) ? right : left;
+                float tFar    = (tLeft < tRight) ? tRight : tLeft;
+                if (stackPtr <= 62)
                 {
-                    stack[stackPtr] = right; stackT[stackPtr] = tRight; stackPtr++;
-                    stack[stackPtr] = left;  stackT[stackPtr] = tLeft;  stackPtr++;
+                    stack[stackPtr] = farChild;  stackT[stackPtr] = tFar;  stackPtr++;
+                    stack[stackPtr] = nearChild; stackT[stackPtr] = tNear; stackPtr++;
                 }
-                else
+                else if (stackPtr < 64)
                 {
-                    stack[stackPtr] = left;  stackT[stackPtr] = tLeft;  stackPtr++;
-                    stack[stackPtr] = right; stackT[stackPtr] = tRight; stackPtr++;
+                    stack[stackPtr] = nearChild; stackT[stackPtr] = tNear; stackPtr++;
                 }
             }
             else if (hitLeft && stackPtr < 64)

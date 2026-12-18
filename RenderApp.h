@@ -61,7 +61,7 @@ private:
     void UpdateRTOutputTexture(Uint32 width, Uint32 height);
 
     // Global light
-    app::FragmentUniforms mainLight;
+    app::FragmentUniforms mainLight{};
 
     // Core SDL State
     GPUContext ctx;

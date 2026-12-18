@@ -5,7 +5,7 @@
 class GPUContext
 {
 public:
-    bool Initialize(const char* title, float w, float h);
+    bool Initialize(const char* title, int w, int h);
     ~GPUContext();
 
     SDL_Window* GetWindow() const;
@@ -15,4 +15,6 @@ private:
     void Cleanup();
     SDL_Window* window = nullptr;
     SDL_GPUDevice* gpu = nullptr;
+    bool windowClaimed = false;
+    bool sdlInitialized = false;
 };

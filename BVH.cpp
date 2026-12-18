@@ -9,6 +9,7 @@
 
 void BVH::Clear()
 {
+    nodeCount.store(0, std::memory_order_relaxed);
     nodes.clear();
     sortedIndices.clear();
 }
@@ -31,7 +32,7 @@ void BVH::Build(const std::vector<app::RTTriangle> &tris,
     nodes.reserve(total * 2);
     sortedIndices.resize(total);
 
-    BuildContext ctx{tris, {}, {}, {}, cancel, progress, 0};
+    BuildContext ctx{tris, {}, {}, {}, cancel, progress, 0, 0};
     ctx.triMin.resize(total);
     ctx.triMax.resize(total);
     ctx.triCentroid.resize(total);
@@ -76,6 +77,7 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
     // Node [0] is the root
     const int32_t nodeIdx = static_cast<int32_t>(nodes.size());
     nodes.push_back(app::GPUBVHNode{});
+    nodeCount.store(nodes.size(), std::memory_order_relaxed);
 
     // Compute tight AABB enclosing all tiangles in [start, start + count)
     glm::vec3 bMin(std::numeric_limits<float>::max());
@@ -100,8 +102,9 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
 
         ctx.placedTriangles += count;
         const size_t total = ctx.tris.size();
-        if (ctx.placedTriangles % 256 == 0 || ctx.placedTriangles == total)
+        if (ctx.placedTriangles - ctx.lastReportedTriangles >= 256 || ctx.placedTriangles == total)
         {
+            ctx.lastReportedTriangles = ctx.placedTriangles;
             ctx.progress.store(static_cast<float>(ctx.placedTriangles) / static_cast<float>(total), std::memory_order_relaxed);
         }
 

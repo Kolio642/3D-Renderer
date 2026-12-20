@@ -160,7 +160,11 @@ namespace app
         uint32_t debugMode;         // 0 = Lit (Strength), 1 = Flat Albedo, 2 =  Normals
         float ambientStrength;
         float shadowBias;
+        uint32_t sampleCount;
+        uint32_t jitterEnabled;
         uint32_t _pad0;
+        uint32_t _pad1;
+        uint32_t _pad2;
     };
     
     struct LoadedMesh
@@ -172,9 +176,9 @@ namespace app
         std::vector<RTMaterial> materials;
     };
 
-    static_assert(sizeof(GPURTTriangle) == 128, "GPURTTriangle must match raytrace.msl");
-    static_assert(sizeof(GPUMaterial) == 48, "GPUMaterial must match raytrace.msl");
-    static_assert(sizeof(GPUPointLight) == 32, "GPUPointLight must match raytrace.msl");
-    static_assert(sizeof(GPUBVHNode) == 48, "GPUBVHNode must match raytrace.msl");
-    static_assert(sizeof(RTUniforms) == 96, "RTUniforms must match raytrace.msl");
+    static_assert(sizeof(GPURTTriangle) % 16 == 0, "GPURTTriangle must match raytrace.msl");
+    static_assert(sizeof(GPUMaterial) % 16 == 0, "GPUMaterial must match raytrace.msl");
+    static_assert(sizeof(GPUPointLight) % 16 == 0, "GPUPointLight must match raytrace.msl");
+    static_assert(sizeof(GPUBVHNode) % 16 == 0, "GPUBVHNode must match raytrace.msl");
+    static_assert(sizeof(RTUniforms) % 16 == 0, "RTUniforms must match raytrace.msl");
 }

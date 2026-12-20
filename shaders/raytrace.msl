@@ -52,7 +52,11 @@ struct RTUniforms {
   uint32_t debugMode; // 0 = Lit (Strength), 1 = Flat Albedo, 2 =  Normals
   float ambientStrength;
   float shadowBias;
+  uint sampleCount;
+  uint jitterEnabled;
   uint _pad0;
+  uint _pad1;
+  uint _pad2;
 };
 
 struct Ray {
@@ -68,6 +72,28 @@ struct HitRecord {
   int triIndex;
   bool hit;
 };
+
+uint PcgHash(uint input)
+{
+  uint state = input * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+uint InitRngState(uint2 gid, uint sampleIndex)
+{
+  uint state = PcgHash(gid.x);
+  state = PcgHash(state ^ gid.y);
+  state = PcgHash(state ^ sampleIndex);
+  return state;
+}
+
+float NextFloat(thread uint &state) {
+  state = state * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  word = (word >> 22u) ^ word;
+  return float(word >> 8u) * (1.0f / 16777216.0f);
+}
 
 Ray MakeRay(float3 origin, float3 dir) {
   Ray r;
@@ -295,14 +321,21 @@ kernel void raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
                           device const GPUMaterial *materials [[buffer(2)]],
                           device const GPUPointLight *lights [[buffer(3)]],
                           device const GPUBVHNode *bvhNodes [[buffer(4)]],
-                          texture2d<float, access::write> outTexture
-                          [[texture(0)]],
-                          uint2 gid [[thread_position_in_grid]]) {
+                          texture2d<float, access::read> PrevAccum [[texture(0)]],
+                          texture2d<float, access::write> nextAccum [[texture(1)]],
+                          texture2d<float, access::write> outTexture [[texture(2)]],
+                          uint2 gid [[thread_position_in_grid]]) 
+{
   if (gid.x >= uniforms.width || gid.y >= uniforms.height)
     return;
 
-  // Pixel center -> NDC: X in [-1, 1], Y in [1, -1] (gid.y = 0 is top of image)
-  float2 pixelCenter = float2(gid) + 0.5f;
+  uint rngState = InitRngState(gid, uniforms.sampleCount);
+  float2 jitter = (uniforms.jitterEnabled != 0u)
+                    ? (float2(NextFloat(rngState), NextFloat(rngState)) - 0.5f)
+                    : float2(0.0f); 
+
+  // Pixel center + jitter -> NDC: X in [-1, 1], Y in [1, -1] (gid.y = 0 is top of image)
+  float2 pixelCenter = float2(gid) + 0.5f + jitter;
   float ndcX = (2.0f * pixelCenter.x / float(uniforms.width)) - 1.0f;
   float ndcY = 1.0f - (2.0f * pixelCenter.y / float(uniforms.height));
 
@@ -336,5 +369,10 @@ kernel void raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
     }
   }
 
-  outTexture.write(float4(outColor, 1.0f), gid);
+  float4 prevSum = (uniforms.sampleCount > 1u) ? PrevAccum.read(gid) : float4(0.0f);
+  float4 newSum = prevSum + float4(outColor, 1.0f);
+  nextAccum.write(newSum, gid);
+
+  float3 avgColor = newSum.rgb / float(max(uniforms.sampleCount, 1u));
+  outTexture.write(float4(avgColor, 1.0f), gid);
 }

@@ -62,31 +62,32 @@ void RenderApp::StartBVHBuild()
 void RenderApp::UpdateRTLightBuffer()
 {
     SDL_GPUDevice *gpu = ctx.GetDevice();
-    if(!gpu)
+    if (!gpu)
         return;
-    
-    if(rtLightBuffer)
+
+    if (rtLightBuffer)
     {
         SDL_ReleaseGPUBuffer(gpu, rtLightBuffer);
         rtLightBuffer = nullptr;
     }
 
-    rtLightCount = static_cast<uint32_t> (pointLights.size());
+    rtLightCount = static_cast<uint32_t>(pointLights.size());
     std::vector<app::GPUPointLight> gpuLights;
     gpuLights.reserve(std::max<size_t>(pointLights.size(), 1));
-    for(const auto &light : pointLights)
+    for (const auto &light : pointLights)
     {
         app::GPUPointLight gl{};
         gl.position = glm::vec4(light.position, 0.0f);
         gl.colorIntensity = glm::vec4(light.color, light.intensity);
         gpuLights.push_back(gl);
     }
-    if(gpuLights.empty())
+    if (gpuLights.empty())
         gpuLights.push_back(app::GPUPointLight{});
-    
+
     rtLightBuffer = CreateStorageBuffer(
         gpuLights.data(), gpuLights.size() * sizeof(app::GPUPointLight), "RT Lights");
     rtLightsDirty = false;
+    ResetRTAccumulation();
 }
 
 void RenderApp::UploadRTResources()
@@ -203,6 +204,8 @@ void RenderApp::ReleaseRTResources()
 
     rtLightCount = 0;
     rtBuffersUploaded = false;
+    ResetRTAccumulation();
+    rtCameraSnapShotValid = false;
 }
 
 bool RenderApp::CreateRayTracePipeline()
@@ -213,10 +216,13 @@ bool RenderApp::CreateRayTracePipeline()
         gpu,
         "shaders/raytrace.msl",
         "raytrace_main",
-        1,      // uniform buffers: RTUniforms at [[buffer(0)]]
-        4,      // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4]
-        1,      // readwrite storage textures: outTexture at [[texture(0)]]
-        8, 8, 1 // thereads
+        1,       // uniform buffers: RTUniforms at [[buffer(0)]]
+        4,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4]
+        2,       // readwrite storage textures: nextAccum[1], outTexture[2]
+        8, 8, 1, // threads
+        0,       // samplers
+        1,       // readonly storage textures: prevAccum[0]
+        0        // readwrite storage buffers
     );
     if (!rtComputePipeline)
         return false;
@@ -265,15 +271,37 @@ bool RenderApp::CreateRayTracePipeline()
     return rtBlitPipeline != nullptr && rtSampler != nullptr;
 }
 
-void RenderApp::UpdateRTOutputTexture(Uint32 width, Uint32 height)
+void RenderApp::ResetRTAccumulation()
+{
+    rtSampleCount = 0;
+    rtAccumReadIndex = 0;
+}
+
+void RenderApp::UpdateRTTextures(Uint32 width, Uint32 height)
 {
     if (width == 0 || height == 0)
         return;
 
-    if (rtOutputTexture == nullptr || currentRTWidth != width || currentRTHeight != height)
+    if (rtOutputTexture == nullptr ||
+        rtAccumTextures[0] == nullptr ||
+        rtAccumTextures[1] == nullptr ||
+        currentRTWidth != width ||
+        currentRTHeight != height)
     {
+        SDL_GPUDevice *gpu = ctx.GetDevice();
         if (rtOutputTexture)
-            SDL_ReleaseGPUTexture(ctx.GetDevice(), rtOutputTexture);
+        {
+            SDL_ReleaseGPUTexture(gpu, rtOutputTexture);
+            rtOutputTexture = nullptr;
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            if (rtAccumTextures[i])
+            {
+                SDL_ReleaseGPUTexture(gpu, rtAccumTextures[i]);
+                rtAccumTextures[i] = nullptr;
+            }
+        }
 
         SDL_GPUTextureCreateInfo texInfo{};
         texInfo.type = SDL_GPU_TEXTURETYPE_2D;
@@ -284,9 +312,15 @@ void RenderApp::UpdateRTOutputTexture(Uint32 width, Uint32 height)
         texInfo.num_levels = 1;
         texInfo.usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 
-        rtOutputTexture = SDL_CreateGPUTexture(ctx.GetDevice(), &texInfo);
+        rtOutputTexture = SDL_CreateGPUTexture(gpu, &texInfo);
+
+        texInfo.usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        rtAccumTextures[0] = SDL_CreateGPUTexture(gpu, &texInfo);
+        rtAccumTextures[1] = SDL_CreateGPUTexture(gpu, &texInfo);
+
         currentRTWidth = width;
         currentRTHeight = height;
+        ResetRTAccumulation();
     }
 }
 
@@ -415,7 +449,8 @@ bool RenderApp::LoadScene(int index)
         if (ctx.GetDevice())
         {
             for (SDL_GPUTexture *tex : mesh.textures)
-                if (tex) SDL_ReleaseGPUTexture(ctx.GetDevice(), tex);
+                if (tex)
+                    SDL_ReleaseGPUTexture(ctx.GetDevice(), tex);
         }
         std::cerr << "Failed to load mesh or mesh has no vertices: " << entry.objPath << '\n';
         return false;
@@ -606,7 +641,7 @@ void RenderApp::Run()
         if (mouseCaptured || !imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
 
-        if(rtBuffersUploaded && rtLightsDirty)
+        if (rtBuffersUploaded && rtLightsDirty)
             UpdateRTLightBuffer();
 
         RenderFrame();
@@ -677,9 +712,17 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     ImGui::Text("FPS: %.1f", fps);
     if (currentMode == app::RAY_TRACING)
     {
-        double mrays = (static_cast<double>(currentRTWidth) * currentRTHeight * fps) / 1e6;
+        bool converged = (rtMaxSamples > 0) && (rtSampleCount >= static_cast<uint32_t>(rtMaxSamples));
         ImGui::SameLine();
-        ImGui::Text("| %.2f M rays/s", mrays);
+        if (converged)
+        {
+            ImGui::Text("| Converged");
+        }
+        else
+        {
+            double mrays = (static_cast<double>(currentRTWidth) * currentRTHeight * fps) / 1e6;
+            ImGui::Text("| %.2f M rays/s", mrays);
+        }
     }
 
     ImGui::SeparatorText("Scene");
@@ -718,8 +761,19 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     if (currentMode == app::RAY_TRACING)
     {
         const char *debugViews[] = {"Lit (Shadows)", "Albedo (Flat)", "Normals"};
-        ImGui::Combo("Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews));
-        ImGui::SliderFloat("Shadow Bias", &rtShadowBias, 0.0f, 0.02f, "%.4f");
+        if (ImGui::Combo("Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews)))
+            ResetRTAccumulation();
+        if (ImGui::SliderFloat("Shadow Bias", &rtShadowBias, 0.0f, 0.02f, "%.4f"))
+            ResetRTAccumulation();
+        if (ImGui::Checkbox("Jitter (AA)", &rtJitterEnabled))
+            ResetRTAccumulation();
+        ImGui::SliderInt("Max Samples", &rtMaxSamples, 1, 4096);
+
+        bool converged = (rtMaxSamples > 0) && (rtSampleCount >= static_cast<uint32_t>(rtMaxSamples));
+        ImGui::Text("Samples: %u / %d (%s)",
+                    rtSampleCount, rtMaxSamples, converged ? "Converged" : "Sampling...");
+        if (ImGui::Button("Reset Accumulation"))
+            ResetRTAccumulation();
     }
 
     bool toneMap = mainLight.lightParams.y > 0.5f;
@@ -736,16 +790,17 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             mainLight.lightPosition.w = isPointLight ? 1.0f : 0.0f;
 
         if (isPointLight)
-            ImGui::SliderFloat3("Position", &mainLight.lightPosition.x, -1.5f, 1.5f);
+            ImGui::SliderFloat3("Position", &mainLight.lightPosition.x, -5.0f, 5.0f);
         else
-            ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -1.0f, 1.0f);
+            ImGui::SliderFloat3("Direction", &mainLight.lightDirection.x, -5.0f, 5.0f);
 
         ImGui::ColorEdit3("Colour", &mainLight.lightColor.x);
         ImGui::SliderFloat("Intensity", &mainLight.lightColor.w, 0.0f, 10.0f);
     }
     else
     {
-        ImGui::SliderFloat("Ambient", &rtAmbientStrngth, 0.0f, 0.5f);
+        if (ImGui::SliderFloat("Ambient", &rtAmbientStrngth, 0.0f, 0.5f))
+            ResetRTAccumulation();
 
         ImGui::Text("Point Lights: %zu", pointLights.size());
         ImGui::SameLine();
@@ -920,45 +975,77 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
     if (!rtBuffersUploaded || !rtComputePipeline || !rtBlitPipeline || width == 0 || height == 0)
         return;
 
-    UpdateRTOutputTexture(width, height);
-    if (!rtOutputTexture)
+    UpdateRTTextures(width, height);
+    if (!rtOutputTexture || !rtAccumTextures[0] || !rtAccumTextures[1])
         return;
 
-    app::RTUniforms uniforms{};
-    uniforms.cameraPos = glm::vec4(camera.position, 0.0f);
-    uniforms.cameraForward = glm::vec4(camera.front, 0.0f);
-    uniforms.cameraRight = glm::vec4(camera.right, 0.0f);
-    uniforms.cameraUp = glm::vec4(camera.up, 0.0f);
-    uniforms.width = width;
-    uniforms.height = height;
-    uniforms.lightCount = rtLightCount;
-    uniforms.tanHalfFov = std::tan(glm::radians(camera.fov) * 0.5f);
-    uniforms.debugMode = static_cast<uint32_t>(rtDebugMode);
-    uniforms.ambientStrength = rtAmbientStrngth;
-    uniforms.shadowBias = rtShadowBias;
+    if (!rtCameraSnapShotValid ||
+        camera.position != lastRTCamPos ||
+        camera.front != lastRTCamFront ||
+        camera.fov != lastRTFov)
+    {
+        ResetRTAccumulation();
+        lastRTCamPos = camera.position;
+        lastRTCamFront = camera.front;
+        lastRTFov = camera.fov;
+        rtCameraSnapShotValid = true;
+    }
 
-    // Compute pass: ray generation + BVH traversal -> rtOutputTexture
-    SDL_GPUStorageTextureReadWriteBinding rwTexBinding{};
-    rwTexBinding.texture = rtOutputTexture;
-    rwTexBinding.mip_level = 0;
-    rwTexBinding.layer = 0;
-    rwTexBinding.cycle = true;
+    const bool needsSample = (rtMaxSamples <= 0) || (rtSampleCount < static_cast<uint32_t>(rtMaxSamples));
+    if (needsSample)
+    {
+        rtSampleCount++;
 
-    SDL_GPUComputePass *computePass = SDL_BeginGPUComputePass(cmdBuf, &rwTexBinding, 1, nullptr, 0);
-    SDL_BindGPUComputePipeline(computePass, rtComputePipeline);
-    SDL_PushGPUComputeUniformData(cmdBuf, 0, &uniforms, sizeof(uniforms));
+        int readIdx = rtAccumReadIndex;
+        int writeIdx = 1 - readIdx;
 
-    SDL_GPUBuffer *storageBuffers[4] = {
-        rtTriangleBuffer,
-        rtMaterialBuffer,
-        rtLightBuffer,
-        rtBVHBuffer};
-    SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 4);
+        app::RTUniforms uniforms{};
+        uniforms.cameraPos = glm::vec4(camera.position, 0.0f);
+        uniforms.cameraForward = glm::vec4(camera.front, 0.0f);
+        uniforms.cameraRight = glm::vec4(camera.right, 0.0f);
+        uniforms.cameraUp = glm::vec4(camera.up, 0.0f);
+        uniforms.width = width;
+        uniforms.height = height;
+        uniforms.lightCount = rtLightCount;
+        uniforms.tanHalfFov = std::tan(glm::radians(camera.fov) * 0.5f);
+        uniforms.debugMode = static_cast<uint32_t>(rtDebugMode);
+        uniforms.ambientStrength = rtAmbientStrngth;
+        uniforms.shadowBias = rtShadowBias;
+        uniforms.sampleCount = rtSampleCount;
+        uniforms.jitterEnabled = rtJitterEnabled ? 1u : 0u;
 
-    Uint32 groupsX = (width + 7) / 8;
-    Uint32 groupsY = (height + 7) / 8;
-    SDL_DispatchGPUCompute(computePass, groupsX, groupsY, 1);
-    SDL_EndGPUComputePass(computePass);
+        // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
+        SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};
+        rwTexBindings[0].texture = rtAccumTextures[writeIdx];
+        rwTexBindings[0].mip_level = 0;
+        rwTexBindings[0].layer = 0;
+        rwTexBindings[0].cycle = false; // Keep ping-pong history deterministic
+
+        rwTexBindings[1].texture = rtOutputTexture;
+        rwTexBindings[1].mip_level = 0;
+        rwTexBindings[1].layer = 0;
+        rwTexBindings[1].cycle = true;
+
+        SDL_GPUComputePass *computePass = SDL_BeginGPUComputePass(cmdBuf, rwTexBindings, 2, nullptr, 0);
+        SDL_BindGPUComputePipeline(computePass, rtComputePipeline);
+        SDL_PushGPUComputeUniformData(cmdBuf, 0, &uniforms, sizeof(uniforms));
+
+        SDL_BindGPUComputeStorageTextures(computePass, 0, &rtAccumTextures[readIdx], 1);
+
+        SDL_GPUBuffer *storageBuffers[4] = {
+            rtTriangleBuffer,
+            rtMaterialBuffer,
+            rtLightBuffer,
+            rtBVHBuffer};
+        SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 4);
+
+        Uint32 groupsX = (width + 7) / 8;
+        Uint32 groupsY = (height + 7) / 8;
+        SDL_DispatchGPUCompute(computePass, groupsX, groupsY, 1);
+        SDL_EndGPUComputePass(computePass);
+
+        rtAccumReadIndex = writeIdx;
+    }
 
     // 2. Blit pass: fullscreen triangle samples rtOutputTexture -> swapchain
     SDL_GPUColorTargetInfo colorTarget{};
@@ -1091,6 +1178,14 @@ void RenderApp::Cleanup()
 
     if (gpu)
     {
+        for (int i = 0; i < 2; i++)
+        {
+            if (rtAccumTextures[i])
+            {
+                SDL_ReleaseGPUTexture(gpu, rtAccumTextures[i]);
+                rtAccumTextures[i] = nullptr;
+            }
+        }
         if (rtOutputTexture)
         {
             SDL_ReleaseGPUTexture(gpu, rtOutputTexture);

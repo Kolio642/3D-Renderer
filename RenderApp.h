@@ -58,9 +58,9 @@ private:
     void RenderRayTraceFrame(SDL_GPUCommandBuffer* cmdBuf, SDL_GPUTexture* swapchainTexture, Uint32 width, Uint32 height);
     SDL_GPUBuffer* CreateStorageBuffer(const void* data, size_t sizeBytes, const char* debugName = nullptr);
     bool CreateRayTracePipeline();
-    void UpdateRTOutputTexture(Uint32 width, Uint32 height);
+    void UpdateRTTextures(Uint32 width, Uint32 height);
+    void ResetRTAccumulation();
     void UpdateRTLightBuffer();
-
     // Global light
     app::FragmentUniforms mainLight{};
 
@@ -112,13 +112,24 @@ private:
     SDL_GPUSampler*          rtSampler = nullptr;
 
     SDL_GPUTexture* rtOutputTexture = nullptr;
+    SDL_GPUTexture* rtAccumTextures[2] {nullptr, nullptr};
+    int             rtAccumReadIndex = 0;
     Uint32          currentRTWidth = 0;
     Uint32          currentRTHeight = 0;
 
-    int rtDebugMode = 0; // 0 = Flat Albedo, 1 = Normals
+    int rtDebugMode = 0; // 0 = Lit (Shadows), 1 = Albedo (Flat), 2 = Normals
     float rtAmbientStrngth = 0.05f;
     float rtShadowBias = 0.001f;
     bool rtLightsDirty = false;
+
+    uint32_t rtSampleCount = 0;
+    int rtMaxSamples = 1024;
+    bool rtJitterEnabled = true;
+
+    glm::vec3 lastRTCamPos{0.0f};
+    glm::vec3 lastRTCamFront{0.0f};
+    float     lastRTFov = 0.0f;
+    bool      rtCameraSnapShotValid = false;
 
     // ImGui state
     bool imguiInitialized = false;

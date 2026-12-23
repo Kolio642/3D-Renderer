@@ -54,9 +54,9 @@ struct RTUniforms {
   float shadowBias;
   uint sampleCount;
   uint jitterEnabled;
+  uint maxBounces;
   uint _pad0;
   uint _pad1;
-  uint _pad2;
 };
 
 struct Ray {
@@ -73,15 +73,13 @@ struct HitRecord {
   bool hit;
 };
 
-uint PcgHash(uint input)
-{
+uint PcgHash(uint input) {
   uint state = input * 747796405u + 2891336453u;
   uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
   return (word >> 22u) ^ word;
 }
 
-uint InitRngState(uint2 gid, uint sampleIndex)
-{
+uint InitRngState(uint2 gid, uint sampleIndex) {
   uint state = PcgHash(gid.x);
   state = PcgHash(state ^ gid.y);
   state = PcgHash(state ^ sampleIndex);
@@ -95,6 +93,12 @@ float NextFloat(thread uint &state) {
   return float(word >> 8u) * (1.0f / 16777216.0f);
 }
 
+float3 RandomUnitVector(thread uint &state) {
+  float z = NextFloat(state) * 2.0f - 1.0f;
+  float a = NextFloat(state) * 6.28318530718f; // 2 * PI
+  float r = sqrt(max(0.0f, 1.0f - z * z));
+  return float3(r * cos(a), r * sin(a), z);
+}
 Ray MakeRay(float3 origin, float3 dir) {
   Ray r;
   r.origin = origin;
@@ -254,34 +258,12 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
   return closest;
 }
 
-float3 ShadeSurface(Ray primaryRay, HitRecord hit,
+float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
+                    device const GPUMaterial &mat,
                     constant RTUniforms &uniforms,
-                    device const GPURTTriangle *triangles,
-                    device const GPUMaterial *materials,
                     device const GPUPointLight *lights,
-                    device const GPUBVHNode *bvhNodes) {
-  device const GPURTTriangle &tri = triangles[hit.triIndex];
-  device const GPUMaterial &mat = materials[tri.materialIndex];
-
-  // Emissive surfaces
-  if (mat.type == 2)
-    return mat.emission.rgb;
-
-  float3 hitPoint = primaryRay.origin + primaryRay.dir * hit.t;
-
-  // Orient geometric normal toward the incoming ray for clean shadow-ray
-  // biasing
-  float3 geomNormal = normalize(tri.faceNormal.xyz);
-  if (dot(geomNormal, primaryRay.dir) > 0.0f)
-    geomNormal = -geomNormal;
-
-  // Smooth shading normal (barycentric interpolation)
-  float w = 1.0f - hit.u - hit.v;
-  float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
-  float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : geomNormal;
-  if (dot(normal, primaryRay.dir) > 0.0f)
-    normal = -normal;
-
+                    device const GPUBVHNode *bvhNodes,
+                    device const GPURTTriangle *triangles) {
   float3 color = mat.albedo.rgb * uniforms.ambientStrength;
 
   for (uint i = 0; i < uniforms.lightCount; i++) {
@@ -316,23 +298,106 @@ float3 ShadeSurface(Ray primaryRay, HitRecord hit,
   return color;
 }
 
-kernel void raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
-                          device const GPURTTriangle *triangles [[buffer(1)]],
-                          device const GPUMaterial *materials [[buffer(2)]],
-                          device const GPUPointLight *lights [[buffer(3)]],
-                          device const GPUBVHNode *bvhNodes [[buffer(4)]],
-                          texture2d<float, access::read> PrevAccum [[texture(0)]],
-                          texture2d<float, access::write> nextAccum [[texture(1)]],
-                          texture2d<float, access::write> outTexture [[texture(2)]],
-                          uint2 gid [[thread_position_in_grid]]) 
-{
+float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
+                  device const GPURTTriangle *triangles,
+                  device const GPUMaterial *materials,
+                  device const GPUPointLight *lights,
+                  device const GPUBVHNode *bvhNodes) {
+  float3 accumColor = float3(0.0f);
+  float3 throughput = float3(1.0f);
+  const float3 missColor = float3(0.08f, 0.10f, 0.14f);
+
+  for (uint bounce = 0; bounce <= uniforms.maxBounces; bounce++) {
+    HitRecord hit = TraverseBVH(ray, 1e30f, false, bvhNodes, triangles);
+
+    if (!hit.hit) {
+      accumColor += throughput * missColor;
+      break;
+    }
+
+    device const GPURTTriangle &tri = triangles[hit.triIndex];
+    device const GPUMaterial &mat = materials[tri.materialIndex];
+
+    // Primary-hit debug visualizations (skip bouncing)
+    if (bounce == 0 && uniforms.debugMode != 0u) {
+      if (uniforms.debugMode == 1u)
+        return (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
+
+      float w = 1.0f - hit.u - hit.v;
+      float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
+      float3 dbgNormal =
+          length(nRaw) > 1e-6f ? normalize(nRaw) : tri.faceNormal.xyz;
+
+      return dbgNormal * 0.5f + 0.5f;
+    }
+
+    float3 hitPoint = ray.origin + ray.dir * hit.t;
+
+    // Orient geometric & shading normals toward the incoming ray
+    float3 geomNormal = normalize(tri.faceNormal.xyz);
+    if (dot(geomNormal, ray.dir) > 0.0f)
+      geomNormal = -geomNormal;
+
+    float w = 1.0f - hit.u - hit.v;
+    float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
+    float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : geomNormal;
+    if (dot(normal, ray.dir) > 0.0f)
+      normal = -normal;
+
+    if (mat.type == 2) // EMISSIVE
+    {
+      accumColor += throughput * mat.emission.rgb;
+      break;
+    }
+
+    if(mat.type == 1) // MIRROR
+    {
+      throughput *= mat.albedo.rgb;
+      if(max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
+        break;
+
+      float3 perfectDir = reflect(ray.dir, normal);
+      if(dot(perfectDir, geomNormal) <= 0.0f)
+        perfectDir = reflect(ray.dir, geomNormal);
+
+      float3 reflectDir = perfectDir;
+      if(mat.roughness > 0.0f)
+      {
+        float roughSq = mat.roughness * mat.roughness;
+        float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+        if(dot(candidate, geomNormal) > 0.0f)
+          reflectDir = candidate;
+      }
+
+      ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+      continue;
+    }
+
+    // DIFFUSE
+    accumColor += throughput * ShadeDiffuse(hitPoint, geomNormal, normal, mat, uniforms, lights, bvhNodes, triangles);
+    break;
+  }
+
+  return accumColor;
+}
+
+kernel void
+raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
+              device const GPURTTriangle *triangles [[buffer(1)]],
+              device const GPUMaterial *materials [[buffer(2)]],
+              device const GPUPointLight *lights [[buffer(3)]],
+              device const GPUBVHNode *bvhNodes [[buffer(4)]],
+              texture2d<float, access::read> PrevAccum [[texture(0)]],
+              texture2d<float, access::write> nextAccum [[texture(1)]],
+              texture2d<float, access::write> outTexture [[texture(2)]],
+              uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= uniforms.width || gid.y >= uniforms.height)
     return;
 
   uint rngState = InitRngState(gid, uniforms.sampleCount);
   float2 jitter = (uniforms.jitterEnabled != 0u)
-                    ? (float2(NextFloat(rngState), NextFloat(rngState)) - 0.5f)
-                    : float2(0.0f); 
+          ? (float2(NextFloat(rngState), NextFloat(rngState)) - 0.5f)
+          : float2(0.0f);
 
   // Pixel center + jitter -> NDC: X in [-1, 1], Y in [1, -1] (gid.y = 0 is top of image)
   float2 pixelCenter = float2(gid) + 0.5f + jitter;
@@ -348,28 +413,10 @@ kernel void raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
                             uniforms.cameraForward.xyz);
 
   Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
-  HitRecord hit = TraverseBVH(ray, 1e30f, false, bvhNodes, triangles);
+  float3 outColor = TraceScene(ray, rngState, uniforms, triangles, materials, lights, bvhNodes);
 
-  float3 outColor = float3(0.08f, 0.10f, 0.14f); // Miss / background color
-  if (hit.hit) {
-    device const GPURTTriangle &tri = triangles[hit.triIndex];
-    device const GPUMaterial &mat = materials[tri.materialIndex];
-
-    if (uniforms.debugMode == 1) {
-      outColor = (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
-    } else if (uniforms.debugMode == 2) {
-      float w = 1.0f - hit.u - hit.v;
-      float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
-      float3 normal =
-          length(nRaw) > 1e-6f ? normalize(nRaw) : tri.faceNormal.xyz;
-      outColor = normal * 0.5f + 0.5f;
-    } else {
-      outColor = ShadeSurface(ray, hit, uniforms, triangles, materials, lights,
-                              bvhNodes);
-    }
-  }
-
-  float4 prevSum = (uniforms.sampleCount > 1u) ? PrevAccum.read(gid) : float4(0.0f);
+  float4 prevSum =
+      (uniforms.sampleCount > 1u) ? PrevAccum.read(gid) : float4(0.0f);
   float4 newSum = prevSum + float4(outColor, 1.0f);
   nextAccum.write(newSum, gid);
 

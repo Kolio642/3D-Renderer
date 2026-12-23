@@ -125,6 +125,7 @@ private:
     uint32_t rtSampleCount = 0;
     int rtMaxSamples = 1024;
     bool rtJitterEnabled = true;
+    int rtMaxBounces = 4;
 
     glm::vec3 lastRTCamPos{0.0f};
     glm::vec3 lastRTCamFront{0.0f};

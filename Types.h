@@ -162,9 +162,9 @@ namespace app
         float shadowBias;
         uint32_t sampleCount;
         uint32_t jitterEnabled;
+        uint32_t maxBounces;
         uint32_t _pad0;
         uint32_t _pad1;
-        uint32_t _pad2;
     };
     
     struct LoadedMesh

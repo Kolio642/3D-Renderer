@@ -767,6 +767,8 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             ResetRTAccumulation();
         if (ImGui::Checkbox("Jitter (AA)", &rtJitterEnabled))
             ResetRTAccumulation();
+        if(ImGui::SliderInt("Max Bounces", &rtMaxBounces, 0, 12))
+            ResetRTAccumulation();
         ImGui::SliderInt("Max Samples", &rtMaxSamples, 1, 4096);
 
         bool converged = (rtMaxSamples > 0) && (rtSampleCount >= static_cast<uint32_t>(rtMaxSamples));
@@ -1013,6 +1015,7 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
         uniforms.shadowBias = rtShadowBias;
         uniforms.sampleCount = rtSampleCount;
         uniforms.jitterEnabled = rtJitterEnabled ? 1u : 0u;
+        uniforms.maxBounces = static_cast<uint32_t>(std::max(rtMaxBounces, 0));
 
         // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
         SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};

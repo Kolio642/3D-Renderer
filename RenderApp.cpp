@@ -90,28 +90,32 @@ void RenderApp::UpdateRTLightBuffer()
     ResetRTAccumulation();
 }
 
-void RenderApp::UploadRTResources()
+void RenderApp::UpdateRTMaterialBuffer()
 {
-    ReleaseRTResources();
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+    if(!gpu)
+        return;
 
-    const auto &cpuTris = scene.GetTriangles();
+    if(rtMaterialBuffer)
+    {
+        SDL_ReleaseGPUBuffer(gpu, rtMaterialBuffer);
+        rtMaterialBuffer = nullptr;
+    }
+
     const auto &cpuMats = scene.GetMaterials();
-
-    // Pack Materials
     std::vector<app::GPUMaterial> gpuMats;
     gpuMats.reserve(std::max<size_t>(cpuMats.size(), 1));
-    for (const auto &mat : cpuMats)
+    for(const auto &mat : cpuMats)
     {
         app::GPUMaterial gm{};
         gm.albedo = glm::vec4(mat.albedo, 0.0f);
         gm.emission = glm::vec4(mat.emission, 0.0f);
         gm.type = static_cast<int32_t>(mat.type);
         gm.roughness = mat.roughness;
-
         gpuMats.push_back(gm);
     }
-
-    if (gpuMats.empty())
+    
+    if(gpuMats.empty())
     {
         app::GPUMaterial fallback{};
         fallback.albedo = glm::vec4(0.8f, 0.8f, 0.8f, 0.0f);
@@ -120,13 +124,25 @@ void RenderApp::UploadRTResources()
         gpuMats.push_back(fallback);
     }
 
+    rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Material");
+    rtMaterialsDirty = false;
+    ResetRTAccumulation();
+}
+
+void RenderApp::UploadRTResources()
+{
+    ReleaseRTResources();
+
+    const auto &cpuTris = scene.GetTriangles();
+    const auto &cpuMats = scene.GetMaterials();
+
     // Pack Triangles in BVH
     std::vector<app::GPURTTriangle> gpuTris;
     const auto &sortedIndices = bvh.GetSortedIndices();
     const auto &bvhNodes = bvh.GetNodes();
 
     gpuTris.reserve(std::max<size_t>(sortedIndices.size(), 1));
-    const int maxMatIndex = static_cast<int>(gpuMats.size()) - 1;
+    const int maxMatIndex = std::max(0, static_cast<int>(cpuMats.size()) - 1);
     for (uint32_t triIdx : sortedIndices)
     {
         const auto &tri = cpuTris[triIdx];
@@ -154,7 +170,7 @@ void RenderApp::UploadRTResources()
 
     // Upload all storage buffers
     rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
-    rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Materials");
+    UpdateRTMaterialBuffer();
     UpdateRTLightBuffer();
     rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
@@ -169,7 +185,7 @@ void RenderApp::UploadRTResources()
     std::cout << "[RT Upload] Tris: " << cpuTris.size()
               << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B)"
               << " | Mats: " << cpuMats.size()
-              << " (" << (gpuMats.size() * sizeof(app::GPUMaterial)) << " B)"
+              << " (" << (std::max<size_t>(cpuMats.size(), 1) * sizeof(app::GPUMaterial)) << " B)"
               << " | Lights: " << rtLightCount
               << " | BVH: " << bvhNodes.size()
               << " nodes (" << (uploadNodes.size() * sizeof(app::GPUBVHNode)) << " B)\n";
@@ -204,6 +220,8 @@ void RenderApp::ReleaseRTResources()
 
     rtLightCount = 0;
     rtBuffersUploaded = false;
+    rtLightsDirty = false;
+    rtMaterialsDirty = false;
     ResetRTAccumulation();
     rtCameraSnapShotValid = false;
 }
@@ -643,6 +661,8 @@ void RenderApp::Run()
 
         if (rtBuffersUploaded && rtLightsDirty)
             UpdateRTLightBuffer();
+        if (rtBuffersUploaded && rtMaterialsDirty)
+            UpdateRTMaterialBuffer();
 
         RenderFrame();
     }
@@ -760,14 +780,12 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
 
     if (currentMode == app::RAY_TRACING)
     {
-        const char *debugViews[] = {"Lit (Shadows)", "Albedo (Flat)", "Normals"};
-        if (ImGui::Combo("Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews)))
-            ResetRTAccumulation();
+        ImGui::SeparatorText("Ray Tracing");
         if (ImGui::SliderFloat("Shadow Bias", &rtShadowBias, 0.0f, 0.02f, "%.4f"))
             ResetRTAccumulation();
         if (ImGui::Checkbox("Jitter (AA)", &rtJitterEnabled))
             ResetRTAccumulation();
-        if(ImGui::SliderInt("Max Bounces", &rtMaxBounces, 0, 12))
+        if (ImGui::SliderInt("Max Bounces", &rtMaxBounces, 0, 12))
             ResetRTAccumulation();
         ImGui::SliderInt("Max Samples", &rtMaxSamples, 1, 4096);
 
@@ -776,6 +794,18 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
                     rtSampleCount, rtMaxSamples, converged ? "Converged" : "Sampling...");
         if (ImGui::Button("Reset Accumulation"))
             ResetRTAccumulation();
+
+        ImGui::SeparatorText("Debug");
+        const char *debugViews[] = {"Lit (Final)", "Albedo (Flat)", "Normals", "Depth", "BVH Heatmap"};
+        if (ImGui::Combo("Debug View", &rtDebugMode, debugViews, IM_ARRAYSIZE(debugViews)))
+            ResetRTAccumulation();
+        if (ImGui::Checkbox("Show BVH Bounds", &rtShowBVHBounds))
+            ResetRTAccumulation();
+        if (rtShowBVHBounds)
+        {
+            if (ImGui::SliderInt("BVH Depth", &rtBVHDebugDepth, 0, 12))
+                ResetRTAccumulation();
+        }
     }
 
     bool toneMap = mainLight.lightParams.y > 0.5f;
@@ -838,9 +868,70 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
         }
     }
 
+    if (currentMode == app::RAY_TRACING && ImGui::CollapsingHeader("Materials"))
+    {
+        auto &mats = scene.GetMaterialsMutable();
+        const char *matTypes[] = {"Diffuse", "Mirror", "Emissive"};
+
+        for (size_t i = 0; i < mats.size(); i++)
+        {
+            auto &mat = mats[i];
+            ImGui::PushID(static_cast<int>(i));
+
+            const char *typeTag = matTypes[std::clamp(static_cast<int>(mat.type), 0, 2)];
+            std::string label = mat.name + " [" + typeTag + "]###Mat" + std::to_string(i);
+            if (ImGui::TreeNode(label.c_str()))
+            {
+                int typeIdx = static_cast<int>(mat.type);
+                if (ImGui::Combo("Type", &typeIdx, matTypes, IM_ARRAYSIZE(matTypes)))
+                {
+                    app::MaterialType newType = static_cast<app::MaterialType>(typeIdx);
+                    if (newType == app::MIRROR && mat.type != app::MIRROR)
+                    {
+                        if (mat.roughness > 0.99f)
+                            mat.roughness = 0.0f;
+                        if (std::max({mat.albedo.r, mat.albedo.g, mat.albedo.b}) < 0.05f)
+                            mat.albedo = glm::vec3(0.95f);
+                    }
+                    else if (newType == app::EMISSIVE && mat.type != app::EMISSIVE)
+                    {
+                        if (std::max({mat.emission.r, mat.emission.g, mat.emission.b}) < 1e-4f)
+                            mat.emission = glm::vec3(4.0f);
+                    }
+                    mat.type = newType;
+                    rtMaterialsDirty = true;
+                }
+
+                if (mat.type == app::DIFFUSE)
+                {
+                    if (ImGui::ColorEdit3("Albedo", &mat.albedo.x))
+                        rtMaterialsDirty = true;
+                }
+                else if (mat.type == app::MIRROR)
+                {
+                    if (ImGui::ColorEdit3("Reflectance", &mat.albedo.x))
+                        rtMaterialsDirty = true;
+                    if (ImGui::SliderFloat("Roughness", &mat.roughness, 0.0f, 1.0f, "%.2f"))
+                        rtMaterialsDirty = true;
+                }
+                else if (mat.type == app::EMISSIVE)
+                {
+                    if (ImGui::ColorEdit3("Emission", &mat.emission.x,
+                                          ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float))
+                        rtMaterialsDirty = true;
+                }
+
+                ImGui::TreePop();
+            }
+
+            ImGui::PopID();
+        }
+    }
+
     ImGui::SeparatorText("Camera");
-    glm::vec3 camPos = camera.position;
-    ImGui::Text("Position: (%.2f, %.2f, %.2f)", camPos.x, camPos.y, camPos.z);
+    ImGui::DragFloat3("Position", &camera.position.x, 0.02f, -20.0f, 20.0f, "%.2f");
+    ImGui::SliderFloat("FOV", &camera.fov, 20.0f, 110.0f, "%.1f deg");
+    ImGui::SliderFloat("Move Speed", &camera.moveSpeed, 0.2f, 10.0f, "%.1f");
     if (ImGui::Button("Reset Camera"))
         camera = Camera(glm::vec3(0.0f, app::CAMERA_HEIGHT, app::CAMERA_DISTANCE));
 
@@ -1016,6 +1107,8 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
         uniforms.sampleCount = rtSampleCount;
         uniforms.jitterEnabled = rtJitterEnabled ? 1u : 0u;
         uniforms.maxBounces = static_cast<uint32_t>(std::max(rtMaxBounces, 0));
+        uniforms.showBVHBounds = rtShowBVHBounds ? 1u : 0u;
+        uniforms.bvhDebugDepth = static_cast<uint32_t>(std::max(rtBVHDebugDepth, 0));
 
         // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
         SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};

@@ -22,6 +22,7 @@ public:
 
     const std::vector<app::RTTriangle>& GetTriangles() const;
     const std::vector<app::RTMaterial>& GetMaterials() const;
+    std::vector<app::RTMaterial>& GetMaterialsMutable();
 
 private:
     SDL_GPUDevice* gpu = nullptr; // Non-owning to differentiate for cleanup

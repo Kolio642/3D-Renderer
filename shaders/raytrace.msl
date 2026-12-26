@@ -49,14 +49,14 @@ struct RTUniforms {
   uint height;
   uint lightCount;
   float tanHalfFov;   // std::tan(glm::radians(fov) * 0.5f)
-  uint32_t debugMode; // 0 = Lit (Strength), 1 = Flat Albedo, 2 =  Normals
+  uint32_t debugMode; // 0 = Final, 1 = Albedo, 2 = Normals, 3 = Depth, 4 = BVH Heatmap
   float ambientStrength;
   float shadowBias;
   uint sampleCount;
   uint jitterEnabled;
   uint maxBounces;
-  uint _pad0;
-  uint _pad1;
+  uint showBVHBounds;
+  uint bvhDebugDepth;
 };
 
 struct Ray {
@@ -167,7 +167,9 @@ bool IntersectTriangle(Ray ray, device const GPURTTriangle &tri, float tMax,
 
 HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
                       device const GPUBVHNode *bvhNodes,
-                      device const GPURTTriangle *triangles) {
+                      device const GPURTTriangle *triangles,
+                      thread uint &aabbTests) {
+  aabbTests = 0u;
   HitRecord closest;
   closest.t = maxT;
   closest.u = 0.0f;
@@ -176,6 +178,7 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
   closest.hit = false;
 
   float tRoot = 0.0f;
+  aabbTests++;
   if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz, bvhNodes[0].boundsMax.xyz,
                      closest.t, tRoot))
     return closest;
@@ -216,14 +219,18 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
 
       float tLeft = 0.0f;
       float tRight = 0.0f;
-      bool hitLeft =
-          (left > 0) &&
-          IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
-                        bvhNodes[left].boundsMax.xyz, closest.t, tLeft);
-      bool hitRight =
-          (right > 0) &&
-          IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
-                        bvhNodes[right].boundsMax.xyz, closest.t, tRight);
+      bool hitLeft = false;
+      if (left > 0) {
+        aabbTests++;
+        hitLeft = IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
+                                bvhNodes[left].boundsMax.xyz, closest.t, tLeft);
+      }
+      bool hitRight = false;
+      if (right > 0) {
+        aabbTests++;
+        hitRight = IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
+                                 bvhNodes[right].boundsMax.xyz, closest.t, tRight);
+      }
 
       if (hitLeft && hitRight) {
         // Push farther child first so the nearer child is popped first
@@ -285,8 +292,9 @@ float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
       continue;
 
     Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
+    uint shadowTests = 0u;
     HitRecord shadowHit = TraverseBVH(shadowRay, max(shadowDist - 1e-4f, 0.0f),
-                                      true, bvhNodes, triangles);
+                                      true, bvhNodes, triangles, shadowTests);
     if (shadowHit.hit)
       continue;
 
@@ -298,17 +306,125 @@ float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
   return color;
 }
 
+float3 HeatmapColor(uint tests) {
+  float t = clamp(float(tests) / 64.0f, 0.0f, 1.0f);
+  if (t < 0.33f)
+    return mix(float3(0.05f, 0.10f, 0.40f), float3(0.0f, 0.85f, 0.55f), t / 0.33f);
+  if (t < 0.66f)
+    return mix(float3(0.0f, 0.85f, 0.55f), float3(1.0f, 0.90f, 0.10f), (t - 0.33f) / 0.33f);
+  return mix(float3(1.0f, 0.90f, 0.10f), float3(1.0f, 0.15f, 0.05f), (t - 0.66f) / 0.34f);
+}
+
+bool IsPointOnAABBEdge(float3 p, float3 bMin, float3 bMax, float t) {
+  float3 extent = bMax - bMin;
+  float baseEps = clamp(0.0025f * t, 0.0004f, 0.012f);
+  float3 axisEps = max(min(float3(baseEps), extent * 0.15f), float3(1e-4f));
+  float3 d = min(abs(p - bMin), abs(p - bMax));
+  int nearAxes = int(d.x < axisEps.x) + int(d.y < axisEps.y) + int(d.z < axisEps.z);
+  return nearAxes >= 2;
+}
+
+bool RayHitsAABBEdges(Ray ray, float3 bMin, float3 bMax, float maxT) {
+  float3 t0 = (bMin - ray.origin) * ray.invDir;
+  float3 t1 = (bMax - ray.origin) * ray.invDir;
+  float3 tSmall = min(t0, t1);
+  float3 tLarge = max(t0, t1);
+
+  float tEnter = max(max(tSmall.x, tSmall.y), tSmall.z);
+  float tExit = min(min(tLarge.x, tLarge.y), tLarge.z);
+  if (tEnter > tExit || tExit <= 0.0f)
+    return false;
+
+  if (tEnter > 1e-4f && tEnter <= maxT + 1e-3f) {
+    float3 pEnter = ray.origin + ray.dir * tEnter;
+    if (IsPointOnAABBEdge(pEnter, bMin, bMax, tEnter))
+      return true;
+  }
+  if (tExit > 1e-4f && tExit <= maxT + 1e-3f) {
+    float3 pExit = ray.origin + ray.dir * tExit;
+    if (IsPointOnAABBEdge(pExit, bMin, bMax, tExit))
+      return true;
+  }
+  return false;
+}
+
+bool TraceBVHBounds(Ray ray, float maxT, uint maxDepth,
+                    device const GPUBVHNode *bvhNodes) {
+  int stackNode[64];
+  uint stackDepth[64];
+  int stackPtr = 0;
+
+  float tRoot = 0.0f;
+  if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz,
+                     bvhNodes[0].boundsMax.xyz, maxT + 1e-3f, tRoot))
+    return false;
+
+  stackNode[stackPtr] = 0;
+  stackDepth[stackPtr] = 0u;
+  stackPtr++;
+
+  while (stackPtr > 0) {
+    stackPtr--;
+    int nodeIdx = stackNode[stackPtr];
+    uint depth = stackDepth[stackPtr];
+    device const GPUBVHNode &node = bvhNodes[nodeIdx];
+
+    if (depth == maxDepth || node.triangleCount > 0) {
+      if (RayHitsAABBEdges(ray, node.boundsMin.xyz, node.boundsMax.xyz, maxT))
+        return true;
+      continue;
+    }
+
+    int left = node.leftChild;
+    int right = node.rightChild;
+    float tDummy = 0.0f;
+    if (left > 0 && stackPtr < 64 &&
+        IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
+                      bvhNodes[left].boundsMax.xyz, maxT + 1e-3f, tDummy)) {
+      stackNode[stackPtr] = left;
+      stackDepth[stackPtr] = depth + 1u;
+      stackPtr++;
+    }
+    if (right > 0 && stackPtr < 64 &&
+        IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
+                      bvhNodes[right].boundsMax.xyz, maxT + 1e-3f, tDummy)) {
+      stackNode[stackPtr] = right;
+      stackDepth[stackPtr] = depth + 1u;
+      stackPtr++;
+    }
+  }
+
+  return false;
+}
+
 float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
                   device const GPURTTriangle *triangles,
                   device const GPUMaterial *materials,
                   device const GPUPointLight *lights,
                   device const GPUBVHNode *bvhNodes) {
+  Ray primaryRay = ray;
+  float primaryHitT = 1e30f;
+
   float3 accumColor = float3(0.0f);
   float3 throughput = float3(1.0f);
   const float3 missColor = float3(0.08f, 0.10f, 0.14f);
 
   for (uint bounce = 0; bounce <= uniforms.maxBounces; bounce++) {
-    HitRecord hit = TraverseBVH(ray, 1e30f, false, bvhNodes, triangles);
+    uint aabbTests = 0u;
+    HitRecord hit = TraverseBVH(ray, 1e30f, false, bvhNodes, triangles, aabbTests);
+
+    if (bounce == 0) {
+      primaryHitT = hit.hit ? hit.t : 1e30f;
+
+      if (uniforms.debugMode == 4u) { // BVH Heatmap (includes misses)
+        accumColor = HeatmapColor(aabbTests);
+        break;
+      }
+      if (uniforms.debugMode == 3u) { // Depth
+        accumColor = hit.hit ? float3(1.0f / (1.0f + hit.t * 0.5f)) : float3(0.0f);
+        break;
+      }
+    }
 
     if (!hit.hit) {
       accumColor += throughput * missColor;
@@ -318,17 +434,20 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     device const GPURTTriangle &tri = triangles[hit.triIndex];
     device const GPUMaterial &mat = materials[tri.materialIndex];
 
-    // Primary-hit debug visualizations (skip bouncing)
+    // Primary-hit Albedo / Normals debug visualizations (skip bouncing)
     if (bounce == 0 && uniforms.debugMode != 0u) {
-      if (uniforms.debugMode == 1u)
-        return (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
+      if (uniforms.debugMode == 1u) {
+        accumColor = (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
+        break;
+      }
 
       float w = 1.0f - hit.u - hit.v;
       float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
       float3 dbgNormal =
           length(nRaw) > 1e-6f ? normalize(nRaw) : tri.faceNormal.xyz;
 
-      return dbgNormal * 0.5f + 0.5f;
+      accumColor = dbgNormal * 0.5f + 0.5f;
+      break;
     }
 
     float3 hitPoint = ray.origin + ray.dir * hit.t;
@@ -376,6 +495,11 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     // DIFFUSE
     accumColor += throughput * ShadeDiffuse(hitPoint, geomNormal, normal, mat, uniforms, lights, bvhNodes, triangles);
     break;
+  }
+
+  if (uniforms.showBVHBounds != 0u &&
+      TraceBVHBounds(primaryRay, primaryHitT, uniforms.bvhDebugDepth, bvhNodes)) {
+    accumColor = mix(accumColor, float3(0.1f, 0.95f, 0.25f), 0.85f);
   }
 
   return accumColor;

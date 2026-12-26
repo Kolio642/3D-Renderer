@@ -241,3 +241,8 @@ const std::vector<app::RTMaterial>& SceneData::GetMaterials() const
 {
     return rtMaterials;
 }
+
+std::vector<app::RTMaterial>& SceneData::GetMaterialsMutable()
+{
+    return rtMaterials;
+}

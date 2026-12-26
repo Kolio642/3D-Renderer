@@ -157,14 +157,14 @@ namespace app
         uint32_t height;
         uint32_t lightCount;
         float tanHalfFov;           // std::tan(glm::radians(fov) * 0.5f)
-        uint32_t debugMode;         // 0 = Lit (Strength), 1 = Flat Albedo, 2 =  Normals
+        uint32_t debugMode;         // 0 = Final, 1 = Albedo, 2 = Normals, 3 = Depth, 4 = BVH Heatmap
         float ambientStrength;
         float shadowBias;
         uint32_t sampleCount;
         uint32_t jitterEnabled;
         uint32_t maxBounces;
-        uint32_t _pad0;
-        uint32_t _pad1;
+        uint32_t showBVHBounds;     // 0 = off, 1 = wireframe overlay
+        uint32_t bvhDebugDepth;     // BVH tree depth to visualize
     };
     
     struct LoadedMesh

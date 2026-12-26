@@ -61,6 +61,7 @@ private:
     void UpdateRTTextures(Uint32 width, Uint32 height);
     void ResetRTAccumulation();
     void UpdateRTLightBuffer();
+    void UpdateRTMaterialBuffer();
     // Global light
     app::FragmentUniforms mainLight{};
 
@@ -117,10 +118,13 @@ private:
     Uint32          currentRTWidth = 0;
     Uint32          currentRTHeight = 0;
 
-    int rtDebugMode = 0; // 0 = Lit (Shadows), 1 = Albedo (Flat), 2 = Normals
+    int rtDebugMode = 0; // 0 = Final, 1 = Albedo, 2 = Normals, 3 = Depth, 4 = BVH Heatmap
     float rtAmbientStrngth = 0.05f;
     float rtShadowBias = 0.001f;
     bool rtLightsDirty = false;
+    bool rtMaterialsDirty = false;
+    bool rtShowBVHBounds = false;
+    int rtBVHDebugDepth = 2;
 
     uint32_t rtSampleCount = 0;
     int rtMaxSamples = 1024;

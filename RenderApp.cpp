@@ -813,6 +813,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
         mainLight.lightParams.y = toneMap ? 1.0f : 0.0f;
 
     ImGui::SeparatorText("Lighting");
+    ImGui::PushID("Lighting");
     if (currentMode == app::RASTERIZATION)
     {
         ImGui::SliderFloat("Ambient", &mainLight.lightParams.x, 0.0f, 1.0f);
@@ -867,6 +868,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             ImGui::PopID();
         }
     }
+    ImGui::PopID();
 
     if (currentMode == app::RAY_TRACING && ImGui::CollapsingHeader("Materials"))
     {
@@ -929,11 +931,13 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     }
 
     ImGui::SeparatorText("Camera");
+    ImGui::PushID("Camera");
     ImGui::DragFloat3("Position", &camera.position.x, 0.02f, -20.0f, 20.0f, "%.2f");
     ImGui::SliderFloat("FOV", &camera.fov, 20.0f, 110.0f, "%.1f deg");
     ImGui::SliderFloat("Move Speed", &camera.moveSpeed, 0.2f, 10.0f, "%.1f");
     if (ImGui::Button("Reset Camera"))
         camera = Camera(glm::vec3(0.0f, app::CAMERA_HEIGHT, app::CAMERA_DISTANCE));
+    ImGui::PopID();
 
     ImGui::End();
 

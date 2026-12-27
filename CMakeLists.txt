@@ -9,7 +9,19 @@ find_package(SDL3 REQUIRED CONFIG)
 find_package(glm REQUIRED)
 
 # ── ImGui sources ──────────────────────────────────────────────
-set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/vendor/imgui)
+if(EXISTS "${CMAKE_SOURCE_DIR}/vendor/imgui/imgui.cpp")
+    set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/vendor/imgui")
+else()
+    include(FetchContent)
+    FetchContent_Declare(
+        imgui
+        URL https://github.com/ocornut/imgui/archive/667c01946451f71f7852aeda8acbdf41d1b9f36a.tar.gz
+        URL_HASH SHA256=2dffb831ddd6034a7c62759e37be954da0c2db923fba793726cf234475c9d933
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+    set(IMGUI_DIR "${imgui_SOURCE_DIR}")
+endif()
 set(IMGUI_SOURCES
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp

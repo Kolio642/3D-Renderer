@@ -54,7 +54,8 @@ Click anywhere on the 3D scene (outside the control panel) to look around. Press
 
 ## Included Scenes
 
-- **Cornell Box** (`resources/CornellBox/`)
+- **Cornell Box** (`resources/CornellBox/`) — Original, Mirror, Sphere, and Water
+- **Šibenik Cathedral** (`resources/sibenik/`)
 - **Stanford Dragon** (`resources/dragon.obj`)
 - **Sponza** (`resources/sponza/`)
 - **Breakfast Room** (`resources/breakfast_room/`)
@@ -64,6 +65,7 @@ Click anywhere on the 3D scene (outside the control panel) to look around. Press
 ## Asset Attributions
 
 - **Cornell Box:** Guedis Cardenas and Morgan McGuire at Williams College (CC BY 3.0)
+- **Šibenik Cathedral:** Marko Dabrovic, holes corrected by Kenzie Lamar, textures by Morgan McGuire
 - **Breakfast Room:** Wig42 (CC BY 3.0), updated by Morgan McGuire & Benedikt Bitterli
 - **Sponza:** Frank Meinl, fixed OBJ version via McGuire Computer Graphics Archive
 - **Stanford Dragon:** Stanford Computer Graphics Laboratory

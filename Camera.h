@@ -38,14 +38,16 @@ public:
 
     glm::mat4 GetProjectionMatrix(float aspect, float nearPlane = 0.05f, float farPlane = 100.0f) const
     {
+        // Metal/SDL_GPU clip-space depth is [0, 1], unlike OpenGL's [-1, 1]
         return glm::perspectiveZO(glm::radians(fov), aspect, nearPlane, farPlane);
     }
 
     void ProcessMouseMovement(float xOffset, float yOffset)
     {
         yaw += xOffset * mouseSens;
-        pitch -= yOffset * mouseSens; // Subtraction is needed because y goes to to bottom
+        pitch -= yOffset * mouseSens; // Screen Y grows downward; invert for world pitch
 
+        // Keep pitch strictly inside (-90, 90) so front never aligns with worldUp
         pitch = glm::clamp(pitch, -89.f, 89.f);
         UpdateVectors();
     }

@@ -74,12 +74,13 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
     if (ctx.cancel.load(std::memory_order_relaxed))
         return -1;
 
-    // Node [0] is the root
+    // Pre-allocate the node before recursing so node[0] is always the root;
+    // indexing by nodeIdx (never holding pointers/references) keeps recursion safe if nodes grows
     const int32_t nodeIdx = static_cast<int32_t>(nodes.size());
     nodes.push_back(app::GPUBVHNode{});
     nodeCount.store(nodes.size(), std::memory_order_relaxed);
 
-    // Compute tight AABB enclosing all tiangles in [start, start + count)
+    // Compute tight AABB enclosing all triangles in [start, start + count)
     glm::vec3 bMin(std::numeric_limits<float>::max());
     glm::vec3 bMax(std::numeric_limits<float>::lowest());
     for (uint32_t i = 0; i < count; i++)
@@ -121,6 +122,7 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
 
     const uint32_t mid = start + count / 2;
 
+    // Partition around the median centroid in O(N) instead of sorting the full range
     std::nth_element(
         sortedIndices.begin() + start,
         sortedIndices.begin() + mid,

@@ -22,7 +22,8 @@ struct VertexKey
 {
     tinyobj::index_t idx;
     int material_id;
-    int nx, ny, nz; // Quantized fallback normal when OBJ lacks vn
+    // Include quantized fallback normals so hard edges without `vn` don't merge and smear
+    int nx, ny, nz;
 };
 
 inline void HashCombine(size_t &seed, size_t v)
@@ -93,31 +94,38 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
 
         app::RTMaterial rtMat{};
         rtMat.name = m.name.empty() ? ("Material_" + std::to_string(i)) : m.name;
-        rtMat.emission = glm::vec3({m.emission[0], m.emission[1], m.emission[2]});
-        rtMat.roughness = 1.0f;
-
-        float maxEmission = std::max({rtMat.emission.r, rtMat.emission.g, rtMat.emission.b});
-        float maxSpec = std::max({m.specular[0], m.specular[1], m.specular[2]});
+        
         glm::vec3 kd(m.diffuse[0], m.diffuse[1], m.diffuse[2]);
+        // Some exporters emit Kd=0 alongside map_Kd; treat as white so texture multiply stays visible
+        if (!m.diffuse_texname.empty() && glm::length(kd) < 1e-4)
+            kd = glm::vec3(1.0f);
 
-        if(maxEmission > 0.0f)
-        {
-            rtMat.type = app::EMISSIVE;
-            rtMat.albedo = kd;
-        }
-        else if(m.illum == 5 || (maxSpec > 0.5f && m.shininess >= 100.0f))
-        {
-            rtMat.type = app::MIRROR;
-            rtMat.albedo = glm::vec3(m.specular[0], m.specular[1], m.specular[2]);
-            rtMat.roughness = glm::clamp(1.0f - m.shininess / 1000.0f, 0.0f, 1.0f);
-        }
+        rtMat.albedo = kd;
+        rtMat.specular = glm::vec3(m.specular[0], m.specular[1], m.specular[2]);
+        rtMat.emission = glm::vec3(m.emission[0], m.emission[1], m.emission[2]);
+        // Blinn-Phong exponent Ns -> microfacet roughness approximation
+        rtMat.roughness = glm::clamp(std::sqrt(2.0f / (std::max(m.shininess, 0.0f) + 2.0f)), 0.0f, 1.0f);
+        rtMat.ior = std::max(m.ior, 1.0f);
+
+        glm::vec3 tf(m.transmittance[0], m.transmittance[1], m.transmittance[2]);
+        float maxTf = std::max({tf.r, tf.g, tf.b});
+
+        // Wavefront illum 6/7 = refractive glass; d < 1 = partial dissolve;
+        // require Kd=0 and Tf<1 on illum 4 because Blender exports opaque walls with illum 4 + Tf=1
+        bool hasRefractionIllum = (m.illum == 6 || m.illum == 7);
+        bool hasPartialDissolve = (m.dissolve < 1.0f);
+        bool hasFilteredIllum4 = (m.illum == 4 && maxTf > 0.0f && maxTf < 0.999f && glm::length(kd) < 1e-4f);
+
+        if(hasRefractionIllum)
+            rtMat.transmission = 1.0f;
+        else if(hasPartialDissolve)
+            rtMat.transmission = glm::clamp(1.0f - m.dissolve, 0.0f, 1.0f);
+        else if(hasFilteredIllum4)
+            rtMat.transmission = 1.0f;
         else
-        {
-            rtMat.type = app::DIFFUSE;
-            if(!m.diffuse_texname.empty() && glm::length(kd) < 1e-4f)
-                kd = glm::vec3(1.0f);
-            rtMat.albedo = kd;
-        }
+            rtMat.transmission = 0.0f;
+
+        rtMat.transmittance = (maxTf > 0.0f) ? tf : glm::vec3(1.0f);
 
         result.materials.push_back(rtMat);
     }
@@ -156,10 +164,6 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                     defaultMaterialId = static_cast<int>(result.materials.size());
                     app::RTMaterial fallback{};
                     fallback.name = "Default";
-                    fallback.albedo = glm::vec3(0.8f, 0.8f, 0.8f);
-                    fallback.emission = glm::vec3(0.0f);
-                    fallback.roughness = 1.0f;
-                    fallback.type = app::DIFFUSE;
                     result.materials.push_back(fallback);
                     result.textures.push_back(nullptr);
                 }
@@ -253,7 +257,8 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                     {
                         vertex.uv = {
                             attrib.texcoords[2 * idx.texcoord_index + 0],
-                            1.0f - attrib.texcoords[2 * idx.texcoord_index + 1] // Flip the y to work with Metal/SDL_GPU
+                            // OBJ UVs have V=0 at bottom-left; Metal/SDL_GPU expects V=0 at top-left
+                            1.0f - attrib.texcoords[2 * idx.texcoord_index + 1]
                         };
                     }
 
@@ -287,7 +292,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
         indices.insert(indices.end(), matIdxList.begin(), matIdxList.end());
     }
 
-    // Normalize the model
+    // Normalize every model into [-1, +1]^3 around origin so camera, light falloff, and bias stay scale-invariant
     if(vertices.empty())
         return result;
 

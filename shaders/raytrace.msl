@@ -18,12 +18,10 @@ struct GPURTTriangle {
 };
 
 struct GPUMaterial {
-  float4 albedo;
-  float4 emission;
-  int type; // 0 = DIFFUSE, 1 = MIRROR, 2 = EMISSIVE
-  float roughness;
-  float _pad0;
-  float _pad1;
+  float4 albedo;         // rgb = Kd, a = roughness
+  float4 specular;       // rgb = Ks, a = transmittion
+  float4 emission;       // rgb = Ke, a = Index of Reflection
+  float4 transmittance;  // rgb = Tf, a = unused 
 };
 
 struct GPUPointLight {
@@ -103,6 +101,7 @@ Ray MakeRay(float3 origin, float3 dir) {
   Ray r;
   r.origin = origin;
   r.dir = dir;
+  // Clamp near-zero components while preserving sign so invDir stays finite for branchless AABB slabs
   float3 safeDir =
       float3(abs(dir.x) > 1e-8f ? dir.x : (dir.x >= 0.0f ? 1e-8f : -1e-8f),
              abs(dir.y) > 1e-8f ? dir.y : (dir.y >= 0.0f ? 1e-8f : -1e-8f),
@@ -266,12 +265,12 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
 }
 
 float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
-                    device const GPUMaterial &mat,
+                    float3 kd,
                     constant RTUniforms &uniforms,
                     device const GPUPointLight *lights,
                     device const GPUBVHNode *bvhNodes,
                     device const GPURTTriangle *triangles) {
-  float3 color = mat.albedo.rgb * uniforms.ambientStrength;
+  float3 color = kd * uniforms.ambientStrength;
 
   for (uint i = 0; i < uniforms.lightCount; i++) {
     device const GPUPointLight &light = lights[i];
@@ -298,9 +297,10 @@ float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
     if (shadowHit.hit)
       continue;
 
+    // Clamp minimum distance squared so points touching a light don't blow up 1/r^2
     float attenuation =
         light.colorIntensity.w / max(lightDist * lightDist, 0.05f);
-    color += mat.albedo.rgb * light.colorIntensity.rgb * NdotL * attenuation;
+    color += kd * light.colorIntensity.rgb * NdotL * attenuation;
   }
 
   return color;
@@ -397,6 +397,12 @@ bool TraceBVHBounds(Ray ray, float maxT, uint maxDepth,
   return false;
 }
 
+float SchlickFresnel(float cosine, float eta) {
+  float r0 = (1.0f - eta) / (1.0f + eta);
+  r0 = r0 * r0;
+  return r0 + (1.0f - r0) * pow(clamp(1.0f - cosine, 0.0f, 1.0f), 5.0f);
+}
+
 float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
                   device const GPURTTriangle *triangles,
                   device const GPUMaterial *materials,
@@ -437,7 +443,14 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     // Primary-hit Albedo / Normals debug visualizations (skip bouncing)
     if (bounce == 0 && uniforms.debugMode != 0u) {
       if (uniforms.debugMode == 1u) {
-        accumColor = (mat.type == 2) ? mat.emission.rgb : mat.albedo.rgb;
+        float maxEmit = max(mat.emission.r, max(mat.emission.g, mat.emission.b));
+        if (maxEmit > 0.0f)
+          accumColor = mat.emission.rgb;
+        else if (mat.specular.a > 0.5f)
+          accumColor = mat.transmittance.rgb;
+        else
+          accumColor = max(mat.albedo.rgb, mat.specular.rgb);
+
         break;
       }
 
@@ -452,49 +465,121 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
 
     float3 hitPoint = ray.origin + ray.dir * hit.t;
 
-    // Orient geometric & shading normals toward the incoming ray
-    float3 geomNormal = normalize(tri.faceNormal.xyz);
-    if (dot(geomNormal, ray.dir) > 0.0f)
-      geomNormal = -geomNormal;
+    // Keep outward orientation before flipping so we know entry vs exit
+    float3 rawGeomNormal = normalize(tri.faceNormal.xyz);
+    bool frontFace = dot(ray.dir, rawGeomNormal) < 0.0f;
+    float3 geomNormal = frontFace ? rawGeomNormal : -rawGeomNormal;
 
     float w = 1.0f - hit.u - hit.v;
     float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
-    float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : geomNormal;
+    float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
     if (dot(normal, ray.dir) > 0.0f)
       normal = -normal;
 
-    if (mat.type == 2) // EMISSIVE
-    {
-      accumColor += throughput * mat.emission.rgb;
-      break;
-    }
+    float3 kd = mat.albedo.rgb;
+    float3 ks = mat.specular.rgb;
+    float3 ke = mat.emission.rgb;
+    float3 tf = mat.transmittance.rgb;
+    float roughness = clamp(mat.albedo.a, 0.0f, 1.0f);
+    float transmission = clamp(mat.specular.a, 0.0f, 1.0f);
+    float ior = max(mat.emission.a, 1.0f);
 
-    if(mat.type == 1) // MIRROR
-    {
-      throughput *= mat.albedo.rgb;
-      if(max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
-        break;
+    accumColor += throughput * ke;
 
-      float3 perfectDir = reflect(ray.dir, normal);
-      if(dot(perfectDir, geomNormal) <= 0.0f)
-        perfectDir = reflect(ray.dir, geomNormal);
+    // 1. Dielectric transmission (Fresnel reflection vs Snell refraction)
+    if (transmission > 0.0f && NextFloat(rngState) < transmission) {
+      float eta = frontFace ? (1.0f / ior) : ior;
 
-      float3 reflectDir = perfectDir;
-      if(mat.roughness > 0.0f)
-      {
-        float roughSq = mat.roughness * mat.roughness;
-        float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
-        if(dot(candidate, geomNormal) > 0.0f)
-          reflectDir = candidate;
+      float cosTheta = min(dot(-ray.dir, normal), 1.0f);
+      float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+      bool cannotRefract = (eta * sinTheta) > 1.0f;
+
+      float fresnel = 0.0f;
+      if (ior > 1.0001f) {
+        // Schlick expects the cosine in the lower-IOR medium (air) so reflectance reaches 1.0 at the TIR angle
+        float cosFresnel = cosTheta;
+        if (!frontFace && !cannotRefract) {
+          cosFresnel = sqrt(max(0.0f, 1.0f - eta * eta * (1.0f - cosTheta * cosTheta)));
+        }
+        fresnel = cannotRefract ? 1.0f : SchlickFresnel(cosFresnel, eta);
       }
 
-      ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+      bool doReflect = cannotRefract || (fresnel > NextFloat(rngState));
+
+      float3 scatterDir;
+      float3 rayOffset;
+      if (doReflect) {
+        scatterDir = reflect(ray.dir, normal);
+        if (dot(scatterDir, geomNormal) <= 0.0f)
+          scatterDir = reflect(ray.dir, geomNormal);
+        rayOffset = geomNormal * uniforms.shadowBias;
+      } else {
+        scatterDir = refract(ray.dir, normal, eta);
+        // Smooth normals at grazing silhouettes can send a refracted ray back onto the entry side
+        if (dot(scatterDir, geomNormal) >= 0.0f)
+          scatterDir = refract(ray.dir, geomNormal, eta);
+
+        if (length(scatterDir) < 1e-6f) {
+          // Flat-triangle fallback hit TIR: reflect on the incoming side instead of launching a zero ray
+          doReflect = true;
+          scatterDir = reflect(ray.dir, geomNormal);
+          rayOffset = geomNormal * uniforms.shadowBias;
+        } else {
+          scatterDir = normalize(scatterDir);
+          // Step across the surface (-geomNormal) so the transmitted ray won't self-hit this triangle
+          rayOffset = -geomNormal * uniforms.shadowBias;
+          // Apply transmission filter only on refraction; exterior Fresnel glints stay un-tinted
+          throughput *= tf;
+        }
+      }
+
+      if (roughness > 0.0f) {
+        float roughSq = roughness * roughness;
+        float3 candidate = normalize(scatterDir + roughSq * RandomUnitVector(rngState));
+        if ((doReflect && dot(candidate, geomNormal) > 0.0f) ||
+            (!doReflect && dot(candidate, geomNormal) < 0.0f)) {
+          scatterDir = candidate;
+        }
+      }
+
+      if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
+        break;
+
+      ray = MakeRay(hitPoint + rayOffset, scatterDir);
       continue;
     }
 
-    // DIFFUSE
-    accumColor += throughput * ShadeDiffuse(hitPoint, geomNormal, normal, mat, uniforms, lights, bvhNodes, triangles);
-    break;
+    // 2. Opaque surface: energy-conserving Diffuse (Kd) + Glossy/Mirror (Ks)
+    float maxSum = max(kd.r + ks.r, max(kd.g + ks.g, kd.b + ks.b));
+    if (maxSum > 1.0f) {
+      kd /= maxSum;
+      ks /= maxSum;
+    }
+
+    accumColor += throughput * ShadeDiffuse(hitPoint, geomNormal, normal, kd,
+                                            uniforms, lights, bvhNodes, triangles);
+
+    float specEnergy = max(ks.r, max(ks.g, ks.b));
+    if (specEnergy <= 1e-4f)
+      break;
+
+    throughput *= ks;
+    if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
+      break;
+
+    float3 perfectDir = reflect(ray.dir, normal);
+    if (dot(perfectDir, geomNormal) <= 0.0f)
+      perfectDir = reflect(ray.dir, geomNormal);
+
+    float3 reflectDir = perfectDir;
+    if (roughness > 0.0f) {
+      float roughSq = roughness * roughness;
+      float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+      if (dot(candidate, geomNormal) > 0.0f)
+        reflectDir = candidate;
+    }
+
+    ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
   }
 
   if (uniforms.showBVHBounds != 0u &&
@@ -539,6 +624,7 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
   Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
   float3 outColor = TraceScene(ray, rngState, uniforms, triangles, materials, lights, bvhNodes);
 
+  // Sample 1 resets accumulation implicitly by skipping PrevAccum.read() (avoids clearing textures on CPU)
   float4 prevSum =
       (uniforms.sampleCount > 1u) ? PrevAccum.read(gid) : float4(0.0f);
   float4 newSum = prevSum + float4(outColor, 1.0f);

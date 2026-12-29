@@ -44,8 +44,8 @@ void RenderApp::StartBVHBuild()
 
     bvhBuildThread = std::thread([this]()
                                  {
-
-        // Read-only access to scene.GetTriangles()
+        // Thread safety: background thread only touches CPU triangles read-only (never SDL_GPU);
+        // StopBVHBuild() joins it before SceneData::Clear() can mutate rtTriangles.
         const auto &tris = scene.GetTriangles();
 
         bvh.Build(tris, bvhCancel, bvhProgress);
@@ -108,19 +108,20 @@ void RenderApp::UpdateRTMaterialBuffer()
     for(const auto &mat : cpuMats)
     {
         app::GPUMaterial gm{};
-        gm.albedo = glm::vec4(mat.albedo, 0.0f);
-        gm.emission = glm::vec4(mat.emission, 0.0f);
-        gm.type = static_cast<int32_t>(mat.type);
-        gm.roughness = mat.roughness;
+        gm.albedo = glm::vec4(mat.albedo, mat.roughness);
+        gm.specular = glm::vec4(mat.specular, mat.transmission);
+        gm.emission = glm::vec4(mat.emission, mat.ior);
+        gm.transmittance = glm::vec4(mat.transmittance, 0.0f);
         gpuMats.push_back(gm);
     }
     
     if(gpuMats.empty())
     {
         app::GPUMaterial fallback{};
-        fallback.albedo = glm::vec4(0.8f, 0.8f, 0.8f, 0.0f);
-        fallback.type = app::DIFFUSE;
-        fallback.roughness = 1.0f;
+        fallback.albedo = glm::vec4(0.8f, 0.8f, 0.8f, 1.0f);
+        fallback.specular = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        fallback.emission = glm::vec4(0.0f, 0.0f, 0.0f, 1.5f);
+        fallback.transmittance = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
         gpuMats.push_back(fallback);
     }
 
@@ -510,7 +511,8 @@ void RenderApp::SeedLightFromScene()
             continue;
 
         const auto &mat = mats[tri.materialIndex];
-        if (mat.type == app::EMISSIVE)
+        float maxEmmit = std::max({mat.emission.r, mat.emission.g, mat.emission.b});
+        if (maxEmmit > 0.0f)
         {
             sumPos += (tri.v0 + tri.v1 + tri.v2) / 3.0f;
             sumNormal += tri.faceNormal;
@@ -526,6 +528,7 @@ void RenderApp::SeedLightFromScene()
         glm::vec3 avgEmit = sumEmission / static_cast<float>(emissiveCount);
         float peak = std::max({avgEmit.r, avgEmit.g, avgEmit.b, 1e-4f});
 
+        // Nudge slightly inside the room along the emissive normal so shadow rays don't start inside ceiling geometry
         pointLights.push_back({avgPos + avgNorms * 0.12f, avgEmit / peak, 2.2f});
     }
     else
@@ -659,6 +662,8 @@ void RenderApp::Run()
         if (mouseCaptured || !imguiInitialized || !ImGui::GetIO().WantCaptureKeyboard)
             camera.ProcessKeyboard(SDL_GetKeyboardState(nullptr), deltaTime);
 
+        // Flush dirty GPU uploads cleanly between frames; DrawImGui() runs mid-frame
+        // after RenderRayTraceFrame() has already bound these buffers to cmdBuf.
         if (rtBuffersUploaded && rtLightsDirty)
             UpdateRTLightBuffer();
         if (rtBuffersUploaded && rtMaterialsDirty)
@@ -873,55 +878,31 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     if (currentMode == app::RAY_TRACING && ImGui::CollapsingHeader("Materials"))
     {
         auto &mats = scene.GetMaterialsMutable();
-        const char *matTypes[] = {"Diffuse", "Mirror", "Emissive"};
 
         for (size_t i = 0; i < mats.size(); i++)
         {
             auto &mat = mats[i];
             ImGui::PushID(static_cast<int>(i));
 
-            const char *typeTag = matTypes[std::clamp(static_cast<int>(mat.type), 0, 2)];
-            std::string label = mat.name + " [" + typeTag + "]###Mat" + std::to_string(i);
+            // "###Mat<i>" fixes the ImGui ID hash independently of any label text changes
+            std::string label = mat.name + "###Mat" + std::to_string(i);
             if (ImGui::TreeNode(label.c_str()))
             {
-                int typeIdx = static_cast<int>(mat.type);
-                if (ImGui::Combo("Type", &typeIdx, matTypes, IM_ARRAYSIZE(matTypes)))
-                {
-                    app::MaterialType newType = static_cast<app::MaterialType>(typeIdx);
-                    if (newType == app::MIRROR && mat.type != app::MIRROR)
-                    {
-                        if (mat.roughness > 0.99f)
-                            mat.roughness = 0.0f;
-                        if (std::max({mat.albedo.r, mat.albedo.g, mat.albedo.b}) < 0.05f)
-                            mat.albedo = glm::vec3(0.95f);
-                    }
-                    else if (newType == app::EMISSIVE && mat.type != app::EMISSIVE)
-                    {
-                        if (std::max({mat.emission.r, mat.emission.g, mat.emission.b}) < 1e-4f)
-                            mat.emission = glm::vec3(4.0f);
-                    }
-                    mat.type = newType;
+                if (ImGui::ColorEdit3("Albedo (Kd)", &mat.albedo.x))
                     rtMaterialsDirty = true;
-                }
-
-                if (mat.type == app::DIFFUSE)
-                {
-                    if (ImGui::ColorEdit3("Albedo", &mat.albedo.x))
-                        rtMaterialsDirty = true;
-                }
-                else if (mat.type == app::MIRROR)
-                {
-                    if (ImGui::ColorEdit3("Reflectance", &mat.albedo.x))
-                        rtMaterialsDirty = true;
-                    if (ImGui::SliderFloat("Roughness", &mat.roughness, 0.0f, 1.0f, "%.2f"))
-                        rtMaterialsDirty = true;
-                }
-                else if (mat.type == app::EMISSIVE)
-                {
-                    if (ImGui::ColorEdit3("Emission", &mat.emission.x,
-                                          ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float))
-                        rtMaterialsDirty = true;
-                }
+                if (ImGui::ColorEdit3("Specular (Ks)", &mat.specular.x))
+                    rtMaterialsDirty = true;
+                if (ImGui::SliderFloat("Roughness", &mat.roughness, 0.0f, 1.0f, "%.2f"))
+                    rtMaterialsDirty = true;
+                if (ImGui::SliderFloat("Transmission", &mat.transmission, 0.0f, 1.0f, "%.2f"))
+                    rtMaterialsDirty = true;
+                if (ImGui::ColorEdit3("Transmittance (Tf)", &mat.transmittance.x))
+                    rtMaterialsDirty = true;
+                if (ImGui::SliderFloat("IOR (Ni)", &mat.ior, 1.0f, 2.5f, "%.2f"))
+                    rtMaterialsDirty = true;
+                if (ImGui::ColorEdit3("Emission (Ke)", &mat.emission.x,
+                                      ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float))
+                    rtMaterialsDirty = true;
 
                 ImGui::TreePop();
             }

@@ -59,13 +59,6 @@ namespace app
         std::string objPath;
         std::string mtlDir;
     };
-    
-    enum MaterialType
-    {
-        DIFFUSE = 0,
-        MIRROR = 1,
-        EMISSIVE = 2
-    };
 
     enum RenderMode
     {
@@ -76,12 +69,13 @@ namespace app
     struct RTMaterial
     {
         std::string name;
-        // Surface reflectance
-        glm::vec3 albedo;
-        // Emitted light (Ke)
-        glm::vec3 emission;
-        float roughness;
-        MaterialType type;
+        glm::vec3 albedo{0.8f};
+        glm::vec3 specular{0.0f};
+        glm::vec3 emission{0.0f};
+        glm::vec3 transmittance{1.0f};
+        float roughness = 1.0f;
+        float transmission = 0.0f;
+        float ior = 1.5f;
     };
     
     struct RTTriangle
@@ -101,7 +95,8 @@ namespace app
         float intensity;
     };
 
-    // GPU-data structs
+    // GPU-data structs: Metal float3 is 16-byte aligned (same size as float4),
+    // so vec3 fields are stored as vec4 with scalars packed into .w/.a to match MSL byte-for-byte.
 
     struct GPURTTriangle    // 16-byte aligned
     {
@@ -121,13 +116,10 @@ namespace app
 
     struct GPUMaterial  // 16-byte aligned
     {
-        glm::vec4 albedo;   // xyz - Kd, w - padding
-        glm::vec4 emission; // xyz = Ke, w - padding
-        int32_t type;       // references app::MaterialType
-        float roughness;    
-        float _pad0;    
-        float _pad1;
-
+        glm::vec4 albedo;           // rgb - Kd, a - roughness
+        glm::vec4 specular;         // rgb - Ks, a - transmission
+        glm::vec4 emission;         // rgb - Ke, a - ior
+        glm::vec4 transmittance;    // rgb - Tf, a - unused
     };
     
     struct GPUPointLight

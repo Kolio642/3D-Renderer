@@ -13,6 +13,7 @@ struct BlitUniforms
     float4 params;
 };
 
+// Bufferless fullscreen triangle: vertexID 0..2 spans (-1,-1)..(3,3) so no VB or quad diagonal seam is needed
 vertex BlitOut blit_vertex(uint vertexID [[vertex_id]])
 {
     BlitOut out;

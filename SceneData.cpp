@@ -166,6 +166,7 @@ void SceneData::Clear()
     if(!gpu)
         return;
 
+    // Previously submitted frames may still reference these buffers/textures on the GPU
     SDL_WaitForGPUIdle(gpu);
 
     for(SDL_GPUTexture *tex : textures)
@@ -224,6 +225,7 @@ SDL_GPUTexture *SceneData::GetTexture(int materialId) const
     if (materialId >= 0 && static_cast<size_t>(materialId) < textures.size() && textures[materialId] != nullptr)
         return textures[materialId];
     
+    // Untextured submeshes bind a 1x1 white fallback so shader texture multiply acts as 1.0
     return fallBackTexture;
 }
 

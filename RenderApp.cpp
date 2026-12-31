@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <cmath>
+#include <limits>
 
 #include <glm/glm.hpp>
 #include <glm/vec3.hpp>
@@ -127,7 +128,44 @@ void RenderApp::UpdateRTMaterialBuffer()
 
     rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Material");
     rtMaterialsDirty = false;
+    if(rtBuffersUploaded)
+        UpdateRTEmissiveBuffer();
     ResetRTAccumulation();
+}
+
+void RenderApp::UpdateRTEmissiveBuffer()
+{
+    SDL_GPUDevice* gpu = ctx.GetDevice();
+    if(!gpu)
+        return;
+    
+    if(rtEmissiveBuffer)
+    {
+        SDL_ReleaseGPUBuffer(gpu, rtEmissiveBuffer);
+        rtEmissiveBuffer = nullptr;
+    }
+
+    const auto &cpuTris = scene.GetTriangles();
+    const auto &cpuMats = scene.GetMaterials();
+    const auto &sortedIndices = bvh.GetSortedIndices();
+
+    std::vector<uint32_t> rtEmissiveIndices;
+    for(uint32_t gpuTriIdx = 0; gpuTriIdx < static_cast<uint32_t>(sortedIndices.size()); gpuTriIdx++)
+    {
+        int matId = cpuTris[sortedIndices[gpuTriIdx]].materialIndex;
+        if (matId >= 0 && matId < static_cast<int>(cpuMats.size()))
+        {
+            const auto &ke = cpuMats[matId].emission;
+            if (std::max({ke.r, ke.g, ke.b}) > 0.0f)
+                rtEmissiveIndices.push_back(gpuTriIdx);
+        }
+    }
+
+    rtEmissiveCount = static_cast<uint32_t>(rtEmissiveIndices.size());
+    if(rtEmissiveIndices.empty())
+        rtEmissiveIndices.push_back(0u);
+
+    rtEmissiveBuffer = CreateStorageBuffer(rtEmissiveIndices.data(), rtEmissiveIndices.size() * sizeof(uint32_t), "RT Emissive");
 }
 
 void RenderApp::UploadRTResources()
@@ -180,9 +218,10 @@ void RenderApp::UploadRTResources()
     rtTriAttribsBuffer = CreateStorageBuffer(gpuAttribs.data(), gpuAttribs.size() * sizeof(app::GPURTTriangleAttribs), "RT TriAttribs");
     UpdateRTMaterialBuffer();
     UpdateRTLightBuffer();
+    UpdateRTEmissiveBuffer();
     rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
-    if (!rtTriangleBuffer || !rtTriAttribsBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer)
+    if (!rtTriangleBuffer || !rtTriAttribsBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer || !rtEmissiveBuffer)
     {
         ReleaseRTResources();
         return;
@@ -196,6 +235,7 @@ void RenderApp::UploadRTResources()
               << " | Mats: " << cpuMats.size()
               << " (" << (std::max<size_t>(cpuMats.size(), 1) * sizeof(app::GPUMaterial)) << " B)"
               << " | Lights: " << rtLightCount
+              << " | Emissive Tris: " << rtEmissiveCount
               << " | BVH: " << bvhNodes.size()
               << " nodes (" << (uploadNodes.size() * sizeof(app::GPUBVHNode)) << " B)\n";
 }
@@ -225,6 +265,12 @@ void RenderApp::ReleaseRTResources()
             SDL_ReleaseGPUBuffer(gpu, rtLightBuffer);
             rtLightBuffer = nullptr;
         }
+        if(rtEmissiveBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtEmissiveBuffer);
+            rtEmissiveBuffer = nullptr;
+            rtEmissiveCount = 0;
+        }
         if (rtBVHBuffer)
         {
             SDL_ReleaseGPUBuffer(gpu, rtBVHBuffer);
@@ -249,7 +295,7 @@ bool RenderApp::CreateRayTracePipeline()
         "shaders/raytrace.msl",
         "raytrace_main",
         1,       // uniform buffers: RTUniforms at [[buffer(0)]]
-        5,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4], triAttribs[5]
+        6,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4], triAttribs[5], emissive[6]
         2,       // readwrite storage textures: nextAccum[1], outTexture[2]
         8, 8, 1, // threads
         0,       // samplers
@@ -513,29 +559,105 @@ void RenderApp::SeedLightFromScene()
     const auto &tris = scene.GetTriangles();
     const auto &mats = scene.GetMaterials();
 
+    glm::vec3 sceneMin(std::numeric_limits<float>::max());
+    glm::vec3 sceneMax(std::numeric_limits<float>::lowest());
+
     glm::vec3 sumPos(0.0f);
     glm::vec3 sumNormal(0.0f);
     glm::vec3 sumEmission(0.0f);
     int emissiveCount = 0;
 
+    // Track 6-axis ray hits from origin to detect enclosed interiors vs open exteriors without hardcoding
+    const glm::vec3 axisDirs[6] = {
+        { 1.0f,  0.0f,  0.0f}, {-1.0f,  0.0f,  0.0f},
+        { 0.0f,  1.0f,  0.0f}, { 0.0f, -1.0f,  0.0f},
+        { 0.0f,  0.0f,  1.0f}, { 0.0f,  0.0f, -1.0f}
+    };
+    float axisBestT[6] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
+    bool axisFrontHit[6] = {false, false, false, false, false, false};
+
     for (const auto &tri : tris)
     {
-        if (tri.materialIndex < 0 || tri.materialIndex >= static_cast<int>(mats.size()))
-            continue;
+        sceneMin = glm::min(sceneMin, glm::min(glm::min(tri.v0, tri.v1), tri.v2));
+        sceneMax = glm::max(sceneMax, glm::max(glm::max(tri.v0, tri.v1), tri.v2));
 
-        const auto &mat = mats[tri.materialIndex];
-        float maxEmmit = std::max({mat.emission.r, mat.emission.g, mat.emission.b});
-        if (maxEmmit > 0.0f)
+        if (tri.materialIndex >= 0 && tri.materialIndex < static_cast<int>(mats.size()))
         {
-            sumPos += (tri.v0 + tri.v1 + tri.v2) / 3.0f;
-            sumNormal += tri.faceNormal;
-            sumEmission += mat.emission;
-            emissiveCount++;
+            const auto &mat = mats[tri.materialIndex];
+            float maxEmit = std::max({mat.emission.r, mat.emission.g, mat.emission.b});
+            if (maxEmit > 0.0f)
+            {
+                sumPos += (tri.v0 + tri.v1 + tri.v2) / 3.0f;
+                sumNormal += tri.faceNormal;
+                sumEmission += mat.emission;
+                emissiveCount++;
+            }
+        }
+
+        // Fast 2D straddle reject before Moller-Trumbore for the 6 axis probes
+        const glm::vec3 e1 = tri.v1 - tri.v0;
+        const glm::vec3 e2 = tri.v2 - tri.v0;
+        for (int r = 0; r < 6; r++)
+        {
+            int axis = r / 2;
+            int uAx = (axis + 1) % 3;
+            int vAx = (axis + 2) % 3;
+            if (std::max({tri.v0[uAx], tri.v1[uAx], tri.v2[uAx]}) < 0.0f ||
+                std::min({tri.v0[uAx], tri.v1[uAx], tri.v2[uAx]}) > 0.0f ||
+                std::max({tri.v0[vAx], tri.v1[vAx], tri.v2[vAx]}) < 0.0f ||
+                std::min({tri.v0[vAx], tri.v1[vAx], tri.v2[vAx]}) > 0.0f)
+                continue;
+
+            const glm::vec3 &dir = axisDirs[r];
+            glm::vec3 h = glm::cross(dir, e2);
+            float a = glm::dot(e1, h);
+            if (std::abs(a) < 1e-8f)
+                continue;
+
+            float f = 1.0f / a;
+            glm::vec3 s = -tri.v0;
+            float u = f * glm::dot(s, h);
+            if (u < 0.0f || u > 1.0f)
+                continue;
+
+            glm::vec3 q = glm::cross(s, e1);
+            float v = f * glm::dot(dir, q);
+            if (v < 0.0f || (u + v) > 1.0f)
+                continue;
+
+            float t = f * glm::dot(e2, q);
+            if (t > 1e-4f && t < axisBestT[r])
+            {
+                axisBestT[r] = t;
+                axisFrontHit[r] = glm::dot(dir, tri.faceNormal) < 0.0f;
+            }
         }
     }
 
-    if (emissiveCount > 0)
+    if (tris.empty())
     {
+        sceneMin = glm::vec3(-1.0f);
+        sceneMax = glm::vec3(1.0f);
+    }
+
+    int frontHitsBeyond035 = 0;
+    for (int r = 0; r < 6; r++)
+    {
+        if (axisBestT[r] < 1e8f && axisFrontHit[r] && axisBestT[r] > 0.35f)
+            frontHitsBeyond035++;
+    }
+
+    const bool isInteriorRoom = (frontHitsBeyond035 >= 2);
+    const bool hitUp = (axisBestT[2] < 1e8f);
+    const bool openSkyAbove = (!hitUp || !axisFrontHit[2]);
+    const bool isInteriorWithEmissives = isInteriorRoom && !openSkyAbove && (emissiveCount > 0);
+
+    if (isInteriorWithEmissives)
+    {
+        // Enclosed room with its own emissive fixtures (e.g., Cornell Box): keep studio mood
+        rtSkyEnabled = false;
+        rtSunEnabled = false;
+
         glm::vec3 avgPos = sumPos / static_cast<float>(emissiveCount);
         glm::vec3 avgNorms = glm::length(sumNormal) > 1e-6f ? glm::normalize(sumNormal) : glm::vec3(0.0f, -1.0f, 0.0f);
         glm::vec3 avgEmit = sumEmission / static_cast<float>(emissiveCount);
@@ -546,9 +668,33 @@ void RenderApp::SeedLightFromScene()
     }
     else
     {
-        pointLights.push_back({glm::vec3(0.0f, 1.2f, 1.8f), glm::vec3(1.0f, 0.98f, 0.95f), 2.5f});
+        // Daylight sun + sky for open objects, open courtyards, and windowed interiors
+        rtSkyEnabled = true;
+        rtSkyIntensity = 0.7f;
+        rtSunEnabled = true;
+        rtSunDir = glm::normalize(glm::vec3(0.55f, 0.75f, 0.45f));
+        rtSunColor = glm::vec3(1.0f, 0.96f, 0.90f);
+        rtSunIntensity = 2.5f;
+
+        if (isInteriorRoom && !openSkyAbove)
+        {
+            // Enclosed room with no emitters (e.g., cathedral, conference): place fill light under the ceiling
+            float lightY = std::min(axisBestT[2] * 0.7f, sceneMax.y * 0.7f);
+            pointLights.push_back({glm::vec3(0.0f, lightY, 0.0f), glm::vec3(1.0f, 0.97f, 0.92f), 1.0f});
+        }
+        else if (isInteriorRoom)
+        {
+            // Open-roof courtyard (e.g., Sponza): gentle central fill under open sky
+            pointLights.push_back({glm::vec3(0.0f, sceneMax.y * 0.6f, 0.0f), glm::vec3(1.0f, 0.97f, 0.92f), 1.2f});
+        }
+        else
+        {
+            // Exterior object (e.g., Dragon, Sports Car): place key light outside above-front-right
+            pointLights.push_back({glm::vec3(0.8f, sceneMax.y + 1.0f, 1.4f), glm::vec3(1.0f, 0.98f, 0.95f), 2.0f});
+        }
     }
 
+    mainLight.lightDirection = glm::vec4(-glm::normalize(rtSunDir), 0.0f);
     mainLight.lightPosition = glm::vec4(pointLights[0].position, 1.0f);
     mainLight.lightColor = glm::vec4(pointLights[0].color, pointLights[0].intensity);
 }
@@ -805,6 +951,10 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             ResetRTAccumulation();
         if (ImGui::SliderInt("Max Bounces", &rtMaxBounces, 0, 12))
             ResetRTAccumulation();
+        if (ImGui::Checkbox("Diffuse GI (Color Bleeding)", &rtDiffuseGI))
+            ResetRTAccumulation();
+        if (ImGui::Checkbox("Area Lights (Soft Shadows)", &rtUseAreaLights))
+            ResetRTAccumulation();
         ImGui::SliderInt("Max Samples", &rtMaxSamples, 1, 4096);
 
         bool converged = (rtMaxSamples > 0) && (rtSampleCount >= static_cast<uint32_t>(rtMaxSamples));
@@ -853,11 +1003,44 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
         if (ImGui::SliderFloat("Ambient", &rtAmbientStrngth, 0.0f, 0.5f))
             ResetRTAccumulation();
 
+        if (ImGui::Checkbox("Sky Dome", &rtSkyEnabled))
+            ResetRTAccumulation();
+        if (rtSkyEnabled)
+        {
+            if (ImGui::SliderFloat("Sky Intensity", &rtSkyIntensity, 0.0f, 3.0f))
+                ResetRTAccumulation();
+        }
+
+        if (ImGui::Checkbox("Sun Light", &rtSunEnabled))
+            ResetRTAccumulation();
+        if (rtSunEnabled)
+        {
+            if (ImGui::DragFloat3("Sun Direction", &rtSunDir.x, 0.02f, -1.0f, 1.0f))
+                ResetRTAccumulation();
+            if (ImGui::ColorEdit3("Sun Colour", &rtSunColor.x))
+                ResetRTAccumulation();
+            if (ImGui::SliderFloat("Sun Intensity", &rtSunIntensity, 0.0f, 10.0f))
+                ResetRTAccumulation();
+        }
+
+        if (ImGui::Checkbox("Camera Headlamp", &rtHeadlampEnabled))
+            ResetRTAccumulation();
+        if (rtHeadlampEnabled)
+        {
+            if (ImGui::SliderFloat("Headlamp Intensity", &rtHeadlampIntensity, 0.1f, 5.0f))
+                ResetRTAccumulation();
+        }
+
         ImGui::Text("Point Lights: %zu", pointLights.size());
-        ImGui::SameLine();
         if (ImGui::Button("+ Add Light"))
         {
             pointLights.push_back({glm::vec3(0.0f, 0.5f, 0.0f), glm::vec3(1.0f), 1.5f});
+            rtLightsDirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+ Light at Camera"))
+        {
+            pointLights.push_back({camera.position + camera.front * 0.25f, glm::vec3(1.0f), 1.5f});
             rtLightsDirty = true;
         }
 
@@ -873,6 +1056,12 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
                     rtLightsDirty = true;
                 if (ImGui::SliderFloat("Intensity", &pointLights[i].intensity, 0.0f, 20.0f))
                     rtLightsDirty = true;
+                if (ImGui::Button("Move Here"))
+                {
+                    pointLights[i].position = camera.position + camera.front * 0.25f;
+                    rtLightsDirty = true;
+                }
+                ImGui::SameLine();
                 if (ImGui::Button("Remove"))
                 {
                     pointLights.erase(pointLights.begin() + static_cast<ptrdiff_t>(i));
@@ -1107,6 +1296,17 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
         uniforms.maxBounces = static_cast<uint32_t>(std::max(rtMaxBounces, 0));
         uniforms.showBVHBounds = rtShowBVHBounds ? 1u : 0u;
         uniforms.bvhDebugDepth = static_cast<uint32_t>(std::max(rtBVHDebugDepth, 0));
+        uniforms.emissiveCount = rtEmissiveCount;
+        uniforms.diffuseGI = rtDiffuseGI ? 1u : 0u;
+        uniforms.useAreaLights = rtUseAreaLights ? 1u : 0u;
+        uniforms.headlampIntensity = rtHeadlampEnabled ? rtHeadlampIntensity : 0.0f;
+
+        glm::vec3 sunDirNorm = (glm::length(rtSunDir) > 1e-6f)
+                                   ? glm::normalize(rtSunDir)
+                                   : glm::vec3(0.0f, 1.0f, 0.0f);
+        uniforms.sunDir = glm::vec4(sunDirNorm, rtSunEnabled ? 1.0f : 0.0f);
+        uniforms.sunColorIntensity = glm::vec4(rtSunColor, rtSunIntensity);
+        uniforms.skyParams = glm::vec4(rtSkyEnabled ? 1.0f : 0.0f, rtSkyIntensity, 0.0f, 0.0f);
 
         // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
         SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};
@@ -1126,13 +1326,14 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
 
         SDL_BindGPUComputeStorageTextures(computePass, 0, &rtAccumTextures[readIdx], 1);
 
-        SDL_GPUBuffer *storageBuffers[5] = {
+        SDL_GPUBuffer *storageBuffers[6] = {
             rtTriangleBuffer,
             rtMaterialBuffer,
             rtLightBuffer,
             rtBVHBuffer,
-            rtTriAttribsBuffer};
-        SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 5);
+            rtTriAttribsBuffer,
+            rtEmissiveBuffer};
+        SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 6);
 
         Uint32 groupsX = (width + 7) / 8;
         Uint32 groupsY = (height + 7) / 8;

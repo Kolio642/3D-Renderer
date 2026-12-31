@@ -62,6 +62,8 @@ private:
     void ResetRTAccumulation();
     void UpdateRTLightBuffer();
     void UpdateRTMaterialBuffer();
+    void UpdateRTEmissiveBuffer();
+
     // Global light
     app::FragmentUniforms mainLight{};
 
@@ -104,7 +106,10 @@ private:
     SDL_GPUBuffer* rtMaterialBuffer   = nullptr;
     SDL_GPUBuffer* rtLightBuffer      = nullptr;
     SDL_GPUBuffer* rtBVHBuffer        = nullptr;
-    uint32_t       rtLightCount     = 0;
+    SDL_GPUBuffer* rtEmissiveBuffer   = nullptr;
+    uint32_t rtLightCount = 0;
+    uint32_t rtEmissiveCount = 0;  
+
 
       // Ray tracing pipeline, blit, and output texture (under private:)
     SDL_GPUComputePipeline*  rtComputePipeline = nullptr;
@@ -126,6 +131,16 @@ private:
     bool rtMaterialsDirty = false;
     bool rtShowBVHBounds = false;
     int rtBVHDebugDepth = 2;
+    bool rtDiffuseGI = true;
+    bool rtUseAreaLights = true;
+    bool rtSkyEnabled = true;
+    float rtSkyIntensity = 0.7f;
+    bool rtSunEnabled = true;
+    glm::vec3 rtSunDir{0.55f, 0.75f, 0.45f};
+    glm::vec3 rtSunColor{1.0f, 0.96f, 0.90f};
+    float rtSunIntensity = 2.5f;
+    bool rtHeadlampEnabled = false;
+    float rtHeadlampIntensity = 1.2f;
 
     uint32_t rtSampleCount = 0;
     int rtMaxSamples = 1024;

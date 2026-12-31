@@ -57,6 +57,13 @@ struct RTUniforms {
   uint maxBounces;
   uint showBVHBounds;
   uint bvhDebugDepth;
+  uint emissiveCount;
+  uint diffuseGI;
+  uint useAreaLights;
+  float headlampIntensity;
+  float4 sunDir;
+  float4 sunColorIntensity;
+  float4 skyParams;
 };
 
 struct Ray {
@@ -269,43 +276,196 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests,
   return closest;
 }
 
-float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
-                    float3 kd,
-                    constant RTUniforms &uniforms,
-                    device const GPUPointLight *lights,
-                    device const GPUBVHNode *bvhNodes,
-                    device const GPURTTriangle *triangles) {
-  float3 color = kd * uniforms.ambientStrength;
+float3 ShadowVisibility(Ray ray, float maxDist,
+                        constant RTUniforms &uniforms,
+                        device const GPUBVHNode *bvhNodes,
+                        device const GPURTTriangle *triangles,
+                        device const GPURTTriangleAttribs *triAttribs,
+                        device const GPUMaterial *materials) {
+  float3 visibility = float3(1.0f);
+  float remainingT = maxDist;
+  Ray segRay = ray;
 
-  for (uint i = 0; i < uniforms.lightCount; i++) {
-    device const GPUPointLight &light = lights[i];
-    float3 toLight = light.position.xyz - hitPoint;
-    float lightDist = length(toLight);
-    if (lightDist <= 1e-6f)
-      continue;
+  // March past up to 8 transmissive layers (water/glass) instead of stopping on any hit
+  for (int step = 0; step < 8; step++) {
+    if (remainingT <= 1e-5f)
+      return visibility;
 
-    float3 lightDir = toLight / lightDist;
-    float NdotL = dot(normal, lightDir);
-    if (NdotL <= 0.0f)
-      continue;
+    uint dummyTests = 0u;
+    HitRecord hit = TraverseBVH(segRay, remainingT, false, false,
+                                bvhNodes, triangles, dummyTests);
+    if (!hit.hit)
+      return visibility;
 
-    float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
-    float3 shadowToLight = light.position.xyz - shadowOrigin;
-    float shadowDist = length(shadowToLight);
-    if (shadowDist <= 1e-6f)
-      continue;
+    device const GPUMaterial &mat = materials[triAttribs[hit.triIndex].materialIndex];
+    float trans = clamp(mat.specular.a, 0.0f, 1.0f);
+    if (trans <= 1e-4f)
+      return float3(0.0f); // Hit an opaque blocker
 
-    Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
-    uint shadowTests = 0u;
-    HitRecord shadowHit = TraverseBVH(shadowRay, max(shadowDist - 1e-4f, 0.0f),
-                                      true, false, bvhNodes, triangles, shadowTests);
-    if (shadowHit.hit)
-      continue;
+    visibility *= trans * mat.transmittance.rgb;
+    if (max(visibility.r, max(visibility.g, visibility.b)) < 1e-3f)
+      return float3(0.0f);
 
-    // Clamp minimum distance squared so points touching a light don't blow up 1/r^2
-    float attenuation =
-        light.colorIntensity.w / max(lightDist * lightDist, 0.05f);
-    color += kd * light.colorIntensity.rgb * NdotL * attenuation;
+    float stepT = hit.t + max(uniforms.shadowBias, 5e-4f);
+    if (stepT >= remainingT)
+      return visibility;
+
+    remainingT -= stepT;
+    segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+  }
+
+  return float3(0.0f);
+}
+
+float3 SampleSky(float3 dir, constant RTUniforms &uniforms, bool includeSunDisc) {
+  if (uniforms.skyParams.x < 0.5f)
+    return float3(0.08f, 0.10f, 0.14f);
+
+  float3 groundColor = float3(0.18f, 0.16f, 0.14f);
+  float3 horizonColor = float3(0.72f, 0.84f, 0.96f);
+  float3 zenithColor = float3(0.22f, 0.48f, 0.88f);
+
+  float3 sky = (dir.y >= 0.0f)
+                   ? mix(horizonColor, zenithColor, pow(clamp(dir.y, 0.0f, 1.0f), 0.55f))
+                   : mix(horizonColor, groundColor, clamp(-dir.y * 2.0f, 0.0f, 1.0f));
+
+  // Only draw the sharp sun disc on camera/mirror/glass rays so diffuse GI avoids fireflies
+  if (includeSunDisc && uniforms.sunDir.w > 0.5f) {
+    float sunDot = max(dot(normalize(dir), normalize(uniforms.sunDir.xyz)), 0.0f);
+    sky += uniforms.sunColorIntensity.rgb * uniforms.sunColorIntensity.a * pow(sunDot, 256.0f) * 2.0f;
+    sky += uniforms.sunColorIntensity.rgb * uniforms.sunColorIntensity.a * pow(sunDot, 16.0f) * 0.12f;
+  }
+
+  return sky * uniforms.skyParams.y;
+}
+
+float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
+                   float3 kd, thread uint &rngState,
+                   constant RTUniforms &uniforms,
+                   device const GPUPointLight *lights,
+                   device const GPUBVHNode *bvhNodes,
+                   device const GPURTTriangle *triangles,
+                   device const GPURTTriangleAttribs *triAttribs,
+                   device const GPUMaterial *materials,
+                   device const uint *emissiveIndices) {
+  float3 color = (uniforms.diffuseGI == 0u) ? (kd * uniforms.ambientStrength) : float3(0.0f);
+
+  // 1. Directional Sun light (shines through transparent stained glass / windows too)
+  if (uniforms.sunDir.w > 0.5f && uniforms.sunColorIntensity.a > 0.0f) {
+    float3 sunL = normalize(uniforms.sunDir.xyz);
+    float NdotL = dot(normal, sunL);
+    if (NdotL > 0.0f) {
+      float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+      Ray sunRay = MakeRay(shadowOrigin, sunL);
+      float3 vis = ShadowVisibility(sunRay, 1e30f, uniforms, bvhNodes,
+                                    triangles, triAttribs, materials);
+      if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
+        color += (kd / 3.14159265f) * uniforms.sunColorIntensity.rgb *
+                 uniforms.sunColorIntensity.a * vis * NdotL;
+      }
+    }
+  }
+
+  // 2. Optional camera headlamp for exploring dark interiors
+  if (uniforms.headlampIntensity > 0.0f) {
+    float3 toCam = uniforms.cameraPos.xyz - hitPoint;
+    float camDist = length(toCam);
+    if (camDist > 1e-5f) {
+      float3 camDir = toCam / camDist;
+      float NdotL = dot(normal, camDir);
+      if (NdotL > 0.0f) {
+        float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+        float3 shadowToCam = uniforms.cameraPos.xyz - shadowOrigin;
+        float shadowDist = length(shadowToCam);
+        if (shadowDist > 1e-5f) {
+          Ray headRay = MakeRay(shadowOrigin, shadowToCam / shadowDist);
+          float3 vis = ShadowVisibility(headRay, max(shadowDist - 1e-4f, 0.0f),
+                                        uniforms, bvhNodes, triangles, triAttribs, materials);
+          if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
+            float atten = uniforms.headlampIntensity / max(camDist * camDist, 0.05f);
+            color += kd * vis * NdotL * atten;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Emissive area lights (soft shadows) or fallback point lights
+  if (uniforms.useAreaLights != 0u && uniforms.emissiveCount > 0u) {
+    uint eIdx = min(uint(NextFloat(rngState) * float(uniforms.emissiveCount)),
+                    uniforms.emissiveCount - 1u);
+    uint lightTriIdx = emissiveIndices[eIdx];
+
+    device const GPURTTriangle &lt = triangles[lightTriIdx];
+    device const GPURTTriangleAttribs &la = triAttribs[lightTriIdx];
+    float3 ke = materials[la.materialIndex].emission.rgb;
+
+    // Uniform random barycentric point on the triangle
+    float r1 = sqrt(NextFloat(rngState));
+    float r2 = NextFloat(rngState);
+    float3 lightPos = (1.0f - r1) * lt.v0.xyz + (r1 * (1.0f - r2)) * lt.v1.xyz +
+                      (r1 * r2) * lt.v2.xyz;
+
+    float3 crossArea = cross(lt.v1.xyz - lt.v0.xyz, lt.v2.xyz - lt.v0.xyz);
+    float dblArea = length(crossArea);
+    if (dblArea > 1e-8f) {
+      float area = 0.5f * dblArea;
+      float3 lightNormal = crossArea / dblArea;
+
+      float3 toLight = lightPos - hitPoint;
+      float distSq = dot(toLight, toLight);
+      float lightDist = sqrt(distSq);
+      if (lightDist > 1e-5f) {
+        float3 lightDir = toLight / lightDist;
+        float NdotL = dot(normal, lightDir);
+        float cosLight = dot(lightNormal, -lightDir);
+        if (NdotL > 0.0f && cosLight > 0.0f) {
+          float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+          float3 shadowToLight = lightPos - shadowOrigin;
+          float shadowDist = length(shadowToLight);
+          if (shadowDist > 1e-4f) {
+            Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
+            float3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-3f, 0.0f),
+                                          uniforms, bvhNodes, triangles, triAttribs, materials);
+            if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
+              float pdfInv = float(uniforms.emissiveCount) * area;
+              float geomTerm = (NdotL * cosLight) / max(distSq, 0.01f);
+              color += (kd / 3.14159265f) * ke * vis * geomTerm * pdfInv;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (uint i = 0; i < uniforms.lightCount; i++) {
+      device const GPUPointLight &light = lights[i];
+      float3 toLight = light.position.xyz - hitPoint;
+      float lightDist = length(toLight);
+      if (lightDist <= 1e-6f)
+        continue;
+
+      float3 lightDir = toLight / lightDist;
+      float NdotL = dot(normal, lightDir);
+      if (NdotL <= 0.0f)
+        continue;
+
+      float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+      float3 shadowToLight = light.position.xyz - shadowOrigin;
+      float shadowDist = length(shadowToLight);
+      if (shadowDist <= 1e-6f)
+        continue;
+
+      Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
+      float3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-4f, 0.0f),
+                                    uniforms, bvhNodes, triangles, triAttribs, materials);
+      if (max(vis.r, max(vis.g, vis.b)) <= 0.0f)
+        continue;
+
+      // Clamp minimum distance squared so points touching a light don't blow up 1/r^2
+      float attenuation =
+          light.colorIntensity.w / max(lightDist * lightDist, 0.05f);
+      color += kd * light.colorIntensity.rgb * vis * NdotL * attenuation;
+    }
   }
 
   return color;
@@ -415,12 +575,13 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
                   device const GPUMaterial *materials,
                   device const GPUPointLight *lights,
                   device const GPUBVHNode *bvhNodes,
+                  device const uint *emissiveIndices,
                   thread float &primaryHitT) {
   primaryHitT = 1e30f;
 
   float3 accumColor = float3(0.0f);
   float3 throughput = float3(1.0f);
-  const float3 missColor = float3(0.08f, 0.10f, 0.14f);
+  bool wasSpecularBounce = false;
 
   for (uint bounce = 0; bounce <= uniforms.maxBounces; bounce++) {
     uint aabbTests = 0u;
@@ -441,7 +602,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     }
 
     if (!hit.hit) {
-      accumColor += throughput * missColor;
+      bool includeSunDisc = (bounce == 0u || wasSpecularBounce);
+      accumColor += throughput * SampleSky(ray.dir, uniforms, includeSunDisc);
       break;
     }
 
@@ -496,7 +658,12 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     float transmission = clamp(mat.specular.a, 0.0f, 1.0f);
     float ior = max(mat.emission.a, 1.0f);
 
-    accumColor += throughput * ke;
+    // Avoid double-counting emitters already sampled by NEE on diffuse bounces;
+    // still count direct camera hits (bounce == 0) and mirror/glass caustics (wasSpecularBounce).
+    if (bounce == 0u || wasSpecularBounce ||
+        uniforms.useAreaLights == 0u || uniforms.emissiveCount == 0u) {
+      accumColor += throughput * ke;
+    }
 
     // 1. Dielectric transmission (Fresnel reflection vs Snell refraction)
     if (transmission > 0.0f && NextFloat(rngState) < transmission) {
@@ -540,8 +707,9 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
           scatterDir = normalize(scatterDir);
           // Step across the surface (-geomNormal) so the transmitted ray won't self-hit this triangle
           rayOffset = -geomNormal * uniforms.shadowBias;
-          // Apply transmission filter only on refraction; exterior Fresnel glints stay un-tinted
-          throughput *= tf;
+          // Apply transmission filter only on entry so closed volumes don't square Tf
+          if (frontFace)
+            throughput *= tf;
         }
       }
 
@@ -557,6 +725,7 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
       if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
         break;
 
+      wasSpecularBounce = true;
       ray = MakeRay(hitPoint + rayOffset, scatterDir);
       continue;
     }
@@ -568,39 +737,89 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
       ks /= maxSum;
     }
 
-    accumColor += throughput * ShadeDiffuse(hitPoint, geomNormal, normal, kd,
-                                            uniforms, lights, bvhNodes, triangles);
+    accumColor += throughput * ShadeDirect(hitPoint, geomNormal, normal, kd, rngState,
+                                           uniforms, lights, bvhNodes, triangles,
+                                           triAttribs, materials, emissiveIndices);
 
+    float diffEnergy = max(kd.r, max(kd.g, kd.b));
     float specEnergy = max(ks.r, max(ks.g, ks.b));
-    if (specEnergy <= 1e-4f)
+
+    if (uniforms.diffuseGI == 0u) {
+      if (specEnergy <= 1e-4f)
+        break;
+
+      // Multiply deterministically on early bounces (avoiding 5x grain spikes while moving);
+      // apply Russian Roulette only at bounce >= 2, and cut off paths below 1% energy.
+      throughput *= ks;
+      if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
+        break;
+
+      if (bounce >= 2u) {
+        float continueProb = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05f, 0.95f);
+        if (NextFloat(rngState) >= continueProb)
+          break;
+        throughput /= continueProb;
+      }
+
+      float3 perfectDir = reflect(ray.dir, normal);
+      if (dot(perfectDir, geomNormal) <= 0.0f)
+        perfectDir = reflect(ray.dir, geomNormal);
+
+      float3 reflectDir = perfectDir;
+      if (roughness > 0.0f) {
+        float roughSq = roughness * roughness;
+        float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+        if (dot(candidate, geomNormal) > 0.0f)
+          reflectDir = candidate;
+      }
+
+      wasSpecularBounce = true;
+      ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+      continue;
+    }
+
+    // Full path-traced GI: choose indirect Diffuse bounce vs Specular bounce
+    float totalEnergy = diffEnergy + specEnergy;
+    if (totalEnergy <= 1e-4f)
       break;
 
-    // Multiply deterministically on early bounces (avoiding 5x grain spikes while moving);
-    // apply Russian Roulette only at bounce >= 2, and cut off paths below 1% energy.
-    throughput *= ks;
-    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
-      break;
+    float specProb = specEnergy / totalEnergy;
+    if (NextFloat(rngState) < specProb) {
+      throughput *= ks / specProb;
+      float3 perfectDir = reflect(ray.dir, normal);
+      if (dot(perfectDir, geomNormal) <= 0.0f)
+        perfectDir = reflect(ray.dir, geomNormal);
 
-    if (bounce >= 2u) {
+      float3 reflectDir = perfectDir;
+      if (roughness > 0.0f) {
+        float roughSq = roughness * roughness;
+        float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+        if (dot(candidate, geomNormal) > 0.0f)
+          reflectDir = candidate;
+      }
+
+      wasSpecularBounce = true;
+      ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+    } else {
+      throughput *= kd / (1.0f - specProb);
+      float3 bounceDir = normal + RandomUnitVector(rngState);
+      if (length(bounceDir) < 1e-6f || dot(bounceDir, geomNormal) <= 0.0f)
+        bounceDir = geomNormal;
+      else
+        bounceDir = normalize(bounceDir);
+
+      wasSpecularBounce = false;
+      ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, bounceDir);
+    }
+
+    if (bounce >= 3u) {
       float continueProb = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05f, 0.95f);
       if (NextFloat(rngState) >= continueProb)
         break;
       throughput /= continueProb;
     }
-
-    float3 perfectDir = reflect(ray.dir, normal);
-    if (dot(perfectDir, geomNormal) <= 0.0f)
-      perfectDir = reflect(ray.dir, geomNormal);
-
-    float3 reflectDir = perfectDir;
-    if (roughness > 0.0f) {
-      float roughSq = roughness * roughness;
-      float3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
-      if (dot(candidate, geomNormal) > 0.0f)
-        reflectDir = candidate;
-    }
-
-    ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+    if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
+      break;
   }
 
   return accumColor;
@@ -613,6 +832,7 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
               device const GPUPointLight *lights [[buffer(3)]],
               device const GPUBVHNode *bvhNodes [[buffer(4)]],
               device const GPURTTriangleAttribs *triAttribs [[buffer(5)]],
+              device const uint *emissiveIndices [[buffer(6)]],
               texture2d<float, access::read> PrevAccum [[texture(0)]],
               texture2d<float, access::write> nextAccum [[texture(1)]],
               texture2d<float, access::write> outTexture [[texture(2)]],
@@ -641,7 +861,7 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
   Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
   float primaryHitT = 1e30f;
   float3 outColor = TraceScene(ray, rngState, uniforms, triangles, triAttribs,
-                               materials, lights, bvhNodes, primaryHitT);
+                               materials, lights, bvhNodes, emissiveIndices, primaryHitT);
 
   if (uniforms.showBVHBounds != 0u &&
       TraceBVHBounds(ray, primaryHitT, uniforms.bvhDebugDepth, bvhNodes)) {

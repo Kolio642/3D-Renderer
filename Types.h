@@ -159,6 +159,13 @@ namespace app
         uint32_t maxBounces;
         uint32_t showBVHBounds;     // 0 = off, 1 = wireframe overlay
         uint32_t bvhDebugDepth;     // BVH tree depth to visualize
+        uint32_t emissiveCount;
+        uint32_t diffuseGI;         // 0 = off, 1 = indirect diffuse bounces
+        uint32_t useAreaLights;     // 0 = point lights, 1 = sample emissive triangles
+        float headlampIntensity;    // 0 = off, >0 = camera-mounted fill light
+        glm::vec4 sunDir;           // xyz = direction TO sun (normalized), w = enabled (0/1)
+        glm::vec4 sunColorIntensity;// rgb = sun color, a = intensity
+        glm::vec4 skyParams;        // x = enabled (0/1), y = sky intensity, zw = unused
     };
     
     struct LoadedMesh

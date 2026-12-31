@@ -1,15 +1,16 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 class ShaderManager
 {
 public:
-    // Loads, configures, and compiles an MSL shader from disk for SDL_GPU
+    // Loads and compiles a logical shader (e.g. "triangle", "blit") using the active backend format (MSL or SPIR-V)
     static SDL_GPUShader* LoadShader(SDL_GPUDevice* gpu,
-                                     const std::string& path,
+                                     const std::string& shaderName,
                                      const char* entryPoint,
                                      SDL_GPUShaderStage stage,
                                      Uint32 numUniformBuffers,
@@ -19,7 +20,7 @@ public:
 
     static SDL_GPUComputePipeline* LoadComputePipeline(
         SDL_GPUDevice* gpu,
-        const std::string &path,
+        const std::string& shaderName,
         const char* entryPoint,
         Uint32 numUniformBuffers,
         Uint32 numReadOnlyStorageBuffers,
@@ -32,6 +33,5 @@ public:
         Uint32 numReadWriteStorageBuffers = 0);
 
 private:
-    // Helper to read raw bytes from disk
-    static std::vector<char> ReadFile(const std::string& path);
+    static std::vector<uint8_t> ReadFile(const std::string& path, bool nullTerminate);
 };

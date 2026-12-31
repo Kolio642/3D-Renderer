@@ -10,6 +10,8 @@
 #include <iostream>
 #include <string>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <algorithm>
 #include <unordered_map>
@@ -18,11 +20,18 @@
 
 namespace
 {
-std::vector<uint8_t> ResizeRGBA8(const uint8_t *src, int srcW, int srcH, int dstW, int dstH)
+std::string NormalizeTexPath(std::string path)
+{
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
+std::vector<uint8_t> ResizeRGBA8(const uint8_t *src, int srcW, int srcH, int dstW, int dstH, bool normalizeRGB)
 {
     std::vector<uint8_t> dst(static_cast<size_t>(dstW) * dstH * 4);
     for (int y = 0; y < dstH; y++)
     {
+        // Map destination texel center onto source texel grid to avoid half-texel shifts
         float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(dstH) * srcH - 0.5f;
         int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, srcH - 1);
         int y1 = std::min(y0 + 1, srcH - 1);
@@ -35,18 +44,91 @@ std::vector<uint8_t> ResizeRGBA8(const uint8_t *src, int srcW, int srcH, int dst
             int x1 = std::min(x0 + 1, srcW - 1);
             float fx = std::clamp(u - static_cast<float>(x0), 0.0f, 1.0f);
 
+            float rgba[4]{};
             for (int c = 0; c < 4; c++)
             {
                 float p00 = src[(y0 * srcW + x0) * 4 + c];
                 float p10 = src[(y0 * srcW + x1) * 4 + c];
                 float p01 = src[(y1 * srcW + x0) * 4 + c];
                 float p11 = src[(y1 * srcW + x1) * 4 + c];
-                float val = glm::mix(glm::mix(p00, p10, fx), glm::mix(p01, p11, fx), fy);
-                dst[(y * dstW + x) * 4 + c] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+                rgba[c] = glm::mix(glm::mix(p00, p10, fx), glm::mix(p01, p11, fx), fy);
             }
+
+            if (normalizeRGB)
+            {
+                // Bilinear averaging shortens interpolated normal vectors; re-normalize back onto the unit hemisphere
+                glm::vec3 n(rgba[0] - 127.5f, rgba[1] - 127.5f, rgba[2] - 127.5f);
+                float len = glm::length(n);
+                if (len > 1e-4f)
+                {
+                    n = (n / len) * 127.5f + 127.5f;
+                    rgba[0] = n.x;
+                    rgba[1] = n.y;
+                    rgba[2] = n.z;
+                }
+                rgba[3] = 255.0f;
+            }
+
+            for (int c = 0; c < 4; c++)
+                dst[(y * dstW + x) * 4 + c] = static_cast<uint8_t>(std::clamp(std::lround(rgba[c]), 0L, 255L));
         }
     }
     return dst;
+}
+
+bool IsGrayscaleRGBA(const uint8_t *rgba, int w, int h)
+{
+    const int total = w * h;
+    const int step = std::max(1, total / 4096);
+    for (int i = 0; i < total; i += step)
+    {
+        const uint8_t r = rgba[static_cast<size_t>(i) * 4 + 0];
+        const uint8_t g = rgba[static_cast<size_t>(i) * 4 + 1];
+        const uint8_t b = rgba[static_cast<size_t>(i) * 4 + 2];
+        if (std::abs(int(r) - int(g)) > 2 || std::abs(int(g) - int(b)) > 2)
+            return false;
+    }
+    return true;
+}
+
+// Convert a grayscale bump/height texture into a tangent-space normal map (+X right, +Y down matching flipped UVs).
+// Uses wrap-around 3x3 Sobel derivatives so tiled bricks and marble floors stay seamless across UV boundaries.
+std::vector<uint8_t> HeightToNormalRGBA8(const uint8_t *rgba, int w, int h, float strength)
+{
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    auto sampleH = [&](int x, int y) -> float
+    {
+        int wx = ((x % w) + w) % w;
+        int wy = ((y % h) + h) % h;
+        const uint8_t *p = rgba + (static_cast<size_t>(wy) * w + wx) * 4;
+        return (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * (1.0f / 255.0f);
+    };
+
+    for (int y = 0; y < h; y++)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            float tl = sampleH(x - 1, y - 1);
+            float t  = sampleH(x,     y - 1);
+            float tr = sampleH(x + 1, y - 1);
+            float l  = sampleH(x - 1, y);
+            float r  = sampleH(x + 1, y);
+            float bl = sampleH(x - 1, y + 1);
+            float b  = sampleH(x,     y + 1);
+            float br = sampleH(x + 1, y + 1);
+
+            float dX = (-tl + tr - 2.0f * l + 2.0f * r - bl + br) * 0.125f;
+            float dY = (-tl - 2.0f * t - tr + bl + 2.0f * b + br) * 0.125f;
+
+            glm::vec3 n = glm::normalize(glm::vec3(-dX * strength, -dY * strength, 1.0f));
+            size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+            out[idx + 0] = static_cast<uint8_t>(std::clamp(std::lround((n.x * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            out[idx + 1] = static_cast<uint8_t>(std::clamp(std::lround((n.y * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            out[idx + 2] = static_cast<uint8_t>(std::clamp(std::lround((n.z * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            out[idx + 3] = 255;
+        }
+    }
+    return out;
 }
 struct VertexKey
 {
@@ -112,6 +194,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
         std::vector<uint8_t> pixels;
         int width = 0;
         int height = 0;
+        bool isNormal = false;
     };
 
     result.textures.resize(materials.size(), nullptr);
@@ -121,17 +204,37 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     std::unordered_map<std::string, int> layerCache;
     int maxLayerDim = 0;
 
+    // Stage unique diffuse ("D|...") and normal/bump ("N|...") layers into one texture2d_array
+    // so the ray-tracing compute kernel only needs a single sampler slot regardless of scene size.
+    auto registerLayer = [&](const std::string &cacheKey, std::vector<uint8_t> pixels,
+                             int w, int h, bool isNormal) -> int
+    {
+        auto it = layerCache.find(cacheKey);
+        if (it != layerCache.end())
+            return it->second;
+
+        int layerIdx = static_cast<int>(stagedLayers.size());
+        layerCache[cacheKey] = layerIdx;
+        maxLayerDim = std::max({maxLayerDim, w, h});
+        stagedLayers.push_back({std::move(pixels), w, h, isNormal});
+        return layerIdx;
+    };
+
     for (size_t i = 0; i < materials.size(); i++)
     {
         const auto& m = materials[i];
 
+        const std::string diffuseName = NormalizeTexPath(m.diffuse_texname);
+        const std::string alphaName = NormalizeTexPath(m.alpha_texname);
+        const std::string normalTexName = NormalizeTexPath(!m.bump_texname.empty() ? m.bump_texname : m.displacement_texname);
+
         app::RTMaterial rtMat{};
         rtMat.name = m.name.empty() ? ("Material_" + std::to_string(i)) : m.name;
-        rtMat.alphaCutout = !m.alpha_texname.empty();
+        rtMat.alphaCutout = !alphaName.empty();
 
-        if (!m.diffuse_texname.empty())
+        if (!diffuseName.empty())
         {
-            std::string texPath = mtlDir + m.diffuse_texname;
+            std::string texPath = mtlDir + diffuseName;
             int w = 0, h = 0, ch = 0;
             stbi_uc *raw = stbi_load(texPath.c_str(), &w, &h, &ch, STBI_rgb_alpha);
             if (raw && w > 0 && h > 0)
@@ -140,11 +243,12 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                 stbi_image_free(raw);
 
                 // If a separate map_d file exists on disk, merge it into the alpha channel;
-                // otherwise keep map_Kd's embedded alpha (e.g. Sponza TGA cutouts).
-                if (!m.alpha_texname.empty())
+                // otherwise keep map_Kd's embedded alpha (e.g. Sponza TGA cutouts), and force
+                // opaque alpha when the material has no map_d (e.g. Sponza lion.tga).
+                if (!alphaName.empty())
                 {
                     int aw = 0, ah = 0, ach = 0;
-                    stbi_uc *mask = stbi_load((mtlDir + m.alpha_texname).c_str(), &aw, &ah, &ach, 1);
+                    stbi_uc *mask = stbi_load((mtlDir + alphaName).c_str(), &aw, &ah, &ach, 1);
                     if (mask && aw > 0 && ah > 0)
                     {
                         for (int y = 0; y < h; y++)
@@ -159,30 +263,61 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
                         stbi_image_free(mask);
                     }
                 }
+                else
+                {
+                    for (size_t p = 3; p < rgba.size(); p += 4)
+                        rgba[p] = 255;
+                }
 
                 result.textures[i] = Create2DFromRGBA(gpu, rgba.data(), w, h);
                 if (result.textures[i] != nullptr)
                     std::cout << "Loaded texture: " << texPath << '\n';
 
-                std::string cacheKey = m.diffuse_texname + "|" + m.alpha_texname;
-                auto it = layerCache.find(cacheKey);
-                if (it != layerCache.end())
-                {
-                    rtMat.textureLayer = it->second;
-                }
-                else
-                {
-                    int layerIdx = static_cast<int>(stagedLayers.size());
-                    layerCache[cacheKey] = layerIdx;
-                    maxLayerDim = std::max({maxLayerDim, w, h});
-                    stagedLayers.push_back({std::move(rgba), w, h});
-                    rtMat.textureLayer = layerIdx;
-                }
+                std::string cacheKey = "D|" + diffuseName + "|" + alphaName;
+                rtMat.textureLayer = registerLayer(cacheKey, std::move(rgba), w, h, false);
             }
             else
             {
                 if (raw) stbi_image_free(raw);
                 std::cerr << "Failed to load texture " << texPath << '\n';
+            }
+        }
+
+        if (!normalTexName.empty())
+        {
+            const float bumpMul = (m.bump_texopt.bump_multiplier > 0.0f) ? m.bump_texopt.bump_multiplier : 1.0f;
+            std::string cacheKey = "N|" + normalTexName + "|" + std::to_string(bumpMul);
+            auto cached = layerCache.find(cacheKey);
+            if (cached != layerCache.end())
+            {
+                rtMat.normalLayer = cached->second;
+            }
+            else
+            {
+                std::string normPath = mtlDir + normalTexName;
+                int nw = 0, nh = 0, nch = 0;
+                stbi_uc *raw = stbi_load(normPath.c_str(), &nw, &nh, &nch, STBI_rgb_alpha);
+                if (raw && nw > 0 && nh > 0)
+                {
+                    std::vector<uint8_t> normRgba(raw, raw + static_cast<size_t>(nw) * nh * 4);
+                    stbi_image_free(raw);
+
+                    // Wavefront bump/map_bump files are often grayscale height maps (e.g. sibenik),
+                    // whereas map_Disp in Sponza provides pre-baked RGB tangent-space normal maps (*_ddn.tga).
+                    const bool isHeightMap = (nch <= 2) || IsGrayscaleRGBA(normRgba.data(), nw, nh);
+                    if (isHeightMap)
+                    {
+                        float heightScale = (bumpMul != 1.0f) ? (4.0f * bumpMul) : 4.0f;
+                        normRgba = HeightToNormalRGBA8(normRgba.data(), nw, nh, heightScale);
+                    }
+
+                    rtMat.normalLayer = registerLayer(cacheKey, std::move(normRgba), nw, nh, true);
+                }
+                else
+                {
+                    if (raw) stbi_image_free(raw);
+                    std::cerr << "Failed to load normal/bump map " << normPath << '\n';
+                }
             }
         }
         
@@ -247,7 +382,7 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
             else
             {
                 std::vector<uint8_t> resized = ResizeRGBA8(
-                    layer.pixels.data(), layer.width, layer.height, targetDim, targetDim);
+                    layer.pixels.data(), layer.width, layer.height, targetDim, targetDim, layer.isNormal);
                 result.rtTexturePixels.insert(result.rtTexturePixels.end(),
                                               resized.begin(), resized.end());
             }

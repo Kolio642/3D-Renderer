@@ -78,6 +78,8 @@ namespace app
         float ior = 1.5f;
         int32_t textureLayer = -1; // -1 = untextured
         bool alphaCutout = false;
+        int32_t normalLayer = -1;  // -1 = no normal/bump map
+        float normalStrength = 1.0f;
     };
     
     struct RTTriangle
@@ -100,6 +102,8 @@ namespace app
 
     // GPU-data structs: Metal float3 is 16-byte aligned (same size as float4),
     // so vec3 fields are stored as vec4 with scalars packed into .w/.a to match MSL byte-for-byte.
+    // Triangle data is split hot (48 B positions tested inside the BVH inner loop) vs
+    // cold (80 B normals, UVs, and material ID fetched only once on the winning hit).
 
     struct GPURTTriangle    // Hot intersection data: 48 bytes (16-byte aligned)
     {
@@ -124,8 +128,8 @@ namespace app
         glm::vec4 albedo;           // rgb - Kd, a - roughness
         glm::vec4 specular;         // rgb - Ks, a - transmission
         glm::vec4 emission;         // rgb - Ke, a - ior
-        glm::vec4 transmittance;    // rgb - Tf, a - unused
-        glm::ivec4 texInfo;         // x = textureLayer (-1 = none), y = alphaCutout (0/1)
+        glm::vec4 transmittance;    // rgb - Tf, a - normalStrength
+        glm::ivec4 texInfo;         // x = diffuseLayer (-1 = none), y = alphaCutout (0/1), z = normalLayer (-1 = none), w = unused
     };
     
     struct GPUPointLight
@@ -169,7 +173,7 @@ namespace app
         float headlampIntensity;    // 0 = off, >0 = camera-mounted fill light
         glm::vec4 sunDir;           // xyz = direction TO sun (normalized), w = enabled (0/1)
         glm::vec4 sunColorIntensity;// rgb = sun color, a = intensity
-        glm::vec4 skyParams;        // x = enabled (0/1), y = sky intensity, zw = unused
+        glm::vec4 skyParams;        // x = skyEnabled (0/1), y = skyIntensity, z = toneMapAndGamma (0/1), w = normalMapsEnabled (0/1)
     };
     
     struct LoadedMesh
@@ -179,6 +183,7 @@ namespace app
         std::vector<SubMesh> subMeshes;
         std::vector<SDL_GPUTexture *> textures;
         std::vector<RTMaterial> materials;
+        // Uniform-dimension texture slices packed sequentially for SDL_GPU_TEXTURETYPE_2D_ARRAY
         std::vector<uint8_t> rtTexturePixels;
         uint32_t textureWidth = 1;
         uint32_t textureHeight = 1;

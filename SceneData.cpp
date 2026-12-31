@@ -23,7 +23,7 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
         return;
     }
 
-    // 1. Create the FallBackTexture
+    // 1. Create the 1x1 white FallBackTexture so untextured raster submeshes can bind cleanly without shader branches
     SDL_GPUTextureCreateInfo fallbackInfo{};
     fallbackInfo.type = SDL_GPU_TEXTURETYPE_2D;
     fallbackInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -75,7 +75,8 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
     textures = std::move(mesh.textures);
     rtMaterials = std::move(mesh.materials);
 
-    // Upload 2D texture array for ray tracing compute shader (hardware REPEAT per slice)
+    // Upload 2D texture array for ray tracing compute shader (always at least a 1x1x1 white slice
+    // so texture2d_array<float> binds validly even on untextured scenes) with hardware REPEAT per slice.
     if (mesh.textureWidth > 0 && mesh.textureHeight > 0 && mesh.textureLayers > 0 && !mesh.rtTexturePixels.empty())
     {
         SDL_GPUTextureCreateInfo arrInfo{};
@@ -128,6 +129,7 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
         if (arrTransfer)
             SDL_ReleaseGPUTransferBuffer(gpu, arrTransfer);
     }
+    // All slices are already copied into GPU memory via SDL_SubmitGPUCommandBuffer; release CPU staging buffer now
     mesh.rtTexturePixels.clear();
     mesh.rtTexturePixels.shrink_to_fit();
 

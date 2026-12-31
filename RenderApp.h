@@ -126,7 +126,7 @@ private:
     Uint32          currentRTHeight = 0;
 
     int rtDebugMode = 0; // 0 = Final, 1 = Albedo, 2 = Normals, 3 = Depth, 4 = BVH Heatmap
-    float rtAmbientStrngth = 0.05f;
+    float rtAmbientStrength = 0.05f;
     float rtShadowBias = 0.001f;
     bool rtLightsDirty = false;
     bool rtMaterialsDirty = false;
@@ -134,6 +134,7 @@ private:
     int rtBVHDebugDepth = 2;
     bool rtDiffuseGI = true;
     bool rtUseAreaLights = true;
+    bool rtNormalMapsEnabled = true;
     bool rtSkyEnabled = true;
     float rtSkyIntensity = 0.7f;
     bool rtSunEnabled = true;

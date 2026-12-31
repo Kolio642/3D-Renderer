@@ -1,0 +1,968 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match Types.h byte-for-byte (std430 for storage buffers, std140 for uniform block)
+struct GPURTTriangle {
+    vec4 v0;
+    vec4 v1;
+    vec4 v2;
+};
+
+struct GPURTTriangleAttribs {
+    vec4 n0;
+    vec4 n1;
+    vec4 n2;
+    vec4 uv01;
+    vec2 uv2;
+    int materialIndex;
+    int _pad0;
+};
+
+struct GPUMaterial {
+    vec4 albedo;        // rgb = Kd, a = roughness
+    vec4 specular;      // rgb = Ks, a = transmission
+    vec4 emission;      // rgb = Ke, a = IOR
+    vec4 transmittance; // rgb = Tf, a = normalStrength
+    ivec4 texInfo;      // x = diffuseLayer (-1 = none), y = alphaCutout (0/1), z = normalLayer (-1 = none), w = unused
+};
+
+struct GPUPointLight {
+    vec4 position;
+    vec4 colorIntensity;
+};
+
+struct GPUBVHNode {
+    vec4 boundsMin;
+    vec4 boundsMax;
+    int leftChild;
+    int rightChild;
+    int triangleStart;
+    int triangleCount;
+};
+
+// SDL_GPU SPIR-V compute descriptor sets:
+//   Set 0: sampled textures -> readonly storage textures -> readonly storage buffers
+//   Set 1: readwrite storage textures -> readwrite storage buffers
+//   Set 2: uniform buffers
+layout(set = 0, binding = 0) uniform sampler2DArray sceneTextures;
+layout(rgba32f, set = 0, binding = 1) uniform readonly image2D PrevAccum;
+layout(std430, set = 0, binding = 2) readonly buffer TrianglesBuffer { GPURTTriangle triangles[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MaterialsBuffer { GPUMaterial materials[]; };
+layout(std430, set = 0, binding = 4) readonly buffer LightsBuffer { GPUPointLight lights[]; };
+layout(std430, set = 0, binding = 5) readonly buffer BVHBuffer { GPUBVHNode bvhNodes[]; };
+layout(std430, set = 0, binding = 6) readonly buffer TriAttribsBuffer { GPURTTriangleAttribs triAttribs[]; };
+layout(std430, set = 0, binding = 7) readonly buffer EmissiveBuffer { uint emissiveIndices[]; };
+
+layout(rgba32f, set = 1, binding = 0) uniform writeonly image2D nextAccum;
+layout(rgba32f, set = 1, binding = 1) uniform writeonly image2D outTexture;
+
+layout(std140, set = 2, binding = 0) uniform RTUniforms {
+    vec4 cameraPos;
+    vec4 cameraForward;
+    vec4 cameraRight;
+    vec4 cameraUp;
+    uint width;
+    uint height;
+    uint lightCount;
+    float tanHalfFov;
+    uint debugMode;
+    float ambientStrength;
+    float shadowBias;
+    uint sampleCount;
+    uint jitterEnabled;
+    uint maxBounces;
+    uint showBVHBounds;
+    uint bvhDebugDepth;
+    uint emissiveCount;
+    uint diffuseGI;
+    uint useAreaLights;
+    float headlampIntensity;
+    vec4 sunDir;
+    vec4 sunColorIntensity;
+    vec4 skyParams;
+} uniforms;
+
+struct Ray {
+    vec3 origin;
+    vec3 dir;
+    vec3 invDir;
+};
+
+struct HitRecord {
+    float t;
+    float u;
+    float v;
+    int triIndex;
+    bool hit;
+};
+
+uint PcgHash(uint inp) {
+    uint state = inp * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+uint InitRngState(uvec2 gid, uint sampleIndex) {
+    uint state = PcgHash(gid.x);
+    state = PcgHash(state ^ gid.y);
+    state = PcgHash(state ^ sampleIndex);
+    return state;
+}
+
+float NextFloat(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    word = (word >> 22u) ^ word;
+    return float(word >> 8u) * (1.0 / 16777216.0);
+}
+
+vec3 RandomUnitVector(inout uint state) {
+    float z = NextFloat(state) * 2.0 - 1.0;
+    float a = NextFloat(state) * 6.28318530718; // 2 * PI
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    return vec3(r * cos(a), r * sin(a), z);
+}
+
+Ray MakeRay(vec3 origin, vec3 dir) {
+    Ray r;
+    r.origin = origin;
+    r.dir = dir;
+    // Clamp near-zero components while preserving sign so invDir stays finite for branchless AABB slabs
+    vec3 safeDir = vec3(
+        abs(dir.x) > 1e-8 ? dir.x : (dir.x >= 0.0 ? 1e-8 : -1e-8),
+        abs(dir.y) > 1e-8 ? dir.y : (dir.y >= 0.0 ? 1e-8 : -1e-8),
+        abs(dir.z) > 1e-8 ? dir.z : (dir.z >= 0.0 ? 1e-8 : -1e-8));
+    r.invDir = 1.0 / safeDir;
+    return r;
+}
+
+// Slab method: tests ray against [bMin, bMax] clipped to [0, tMax]
+bool IntersectAABB(Ray ray, vec3 bMin, vec3 bMax, float tMax, out float tNearOut) {
+    vec3 t0 = (bMin - ray.origin) * ray.invDir;
+    vec3 t1 = (bMax - ray.origin) * ray.invDir;
+
+    vec3 tSmall = min(t0, t1);
+    vec3 tLarge = max(t0, t1);
+
+    float tNear = max(max(tSmall.x, tSmall.y), max(tSmall.z, 0.0));
+    float tFar = min(min(tLarge.x, tLarge.y), min(tLarge.z, tMax));
+
+    tNearOut = tNear;
+    return tNear <= tFar;
+}
+
+// Moller-Trumbore ray-triangle intersection
+bool IntersectTriangle(Ray ray, GPURTTriangle tri, float tMax, out HitRecord rec) {
+    const float DET_EPS = 1e-8;
+    const float T_EPS = 1e-5;
+
+    vec3 v0 = tri.v0.xyz;
+    vec3 edge1 = tri.v1.xyz - v0;
+    vec3 edge2 = tri.v2.xyz - v0;
+
+    vec3 h = cross(ray.dir, edge2);
+    float a = dot(edge1, h);
+    if (abs(a) < DET_EPS)
+        return false;
+
+    float f = 1.0 / a;
+    vec3 s = ray.origin - v0;
+    float u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0)
+        return false;
+
+    vec3 q = cross(s, edge1);
+    float v = f * dot(ray.dir, q);
+    if (v < 0.0 || (u + v) > 1.0)
+        return false;
+
+    float t = f * dot(edge2, q);
+    if (t > T_EPS && t < tMax) {
+        rec.t = t;
+        rec.u = u;
+        rec.v = v;
+        rec.triIndex = -1;
+        rec.hit = true;
+        return true;
+    }
+
+    return false;
+}
+
+HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests, out uint aabbTests) {
+    aabbTests = 0u;
+    HitRecord closest;
+    closest.t = maxT;
+    closest.u = 0.0;
+    closest.v = 0.0;
+    closest.triIndex = -1;
+    closest.hit = false;
+
+    float tRoot = 0.0;
+    if (countTests)
+        aabbTests++;
+    if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz, bvhNodes[0].boundsMax.xyz, closest.t, tRoot))
+        return closest;
+
+    int stack[48];
+    float stackT[48];
+    int stackPtr = 0;
+
+    stack[stackPtr] = 0;
+    stackT[stackPtr] = tRoot;
+    stackPtr++;
+
+    while (stackPtr > 0) {
+        stackPtr--;
+        int nodeIdx = stack[stackPtr];
+        float nodeT = stackT[stackPtr];
+
+        // A closer hit was found after this node was pushed -> prune
+        if (nodeT > closest.t)
+            continue;
+
+        GPUBVHNode node = bvhNodes[nodeIdx];
+
+        if (node.triangleCount > 0) {
+            for (int i = 0; i < node.triangleCount; i++) {
+                int triIdx = node.triangleStart + i;
+                HitRecord tmp;
+                if (IntersectTriangle(ray, triangles[triIdx], closest.t, tmp)) {
+                    closest = tmp;
+                    closest.triIndex = triIdx;
+                    if (anyHit)
+                        return closest;
+                }
+            }
+        } else {
+            int left = node.leftChild;
+            int right = node.rightChild;
+
+            float tLeft = 0.0;
+            float tRight = 0.0;
+            bool hitLeft = false;
+            if (left > 0) {
+                if (countTests)
+                    aabbTests++;
+                hitLeft = IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
+                                        bvhNodes[left].boundsMax.xyz, closest.t, tLeft);
+            }
+            bool hitRight = false;
+            if (right > 0) {
+                if (countTests)
+                    aabbTests++;
+                hitRight = IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
+                                         bvhNodes[right].boundsMax.xyz, closest.t, tRight);
+            }
+
+            if (hitLeft && hitRight) {
+                // Push farther child first so the LIFO stack pops the nearer child next;
+                // shrinking closest.t early lets the (nodeT > closest.t) check prune the far child.
+                int nearChild = (tLeft < tRight) ? left : right;
+                float tNear = (tLeft < tRight) ? tLeft : tRight;
+                int farChild = (tLeft < tRight) ? right : left;
+                float tFar = (tLeft < tRight) ? tRight : tLeft;
+                if (stackPtr <= 46) {
+                    stack[stackPtr] = farChild;
+                    stackT[stackPtr] = tFar;
+                    stackPtr++;
+                    stack[stackPtr] = nearChild;
+                    stackT[stackPtr] = tNear;
+                    stackPtr++;
+                } else if (stackPtr < 48) {
+                    stack[stackPtr] = nearChild;
+                    stackT[stackPtr] = tNear;
+                    stackPtr++;
+                }
+            } else if (hitLeft && stackPtr < 48) {
+                stack[stackPtr] = left;
+                stackT[stackPtr] = tLeft;
+                stackPtr++;
+            } else if (hitRight && stackPtr < 48) {
+                stack[stackPtr] = right;
+                stackT[stackPtr] = tRight;
+                stackPtr++;
+            }
+        }
+    }
+
+    return closest;
+}
+
+vec4 SampleMaterialTexture(GPURTTriangleAttribs attr, GPUMaterial mat, float u, float v) {
+    if (mat.texInfo.x < 0)
+        return vec4(1.0);
+
+    float w = 1.0 - u - v;
+    vec2 uv = w * attr.uv01.xy + u * attr.uv01.zw + v * attr.uv2;
+    vec4 texel = textureLod(sceneTextures, vec3(uv, float(mat.texInfo.x)), 0.0);
+    // Match triangle shader: convert sRGB albedo textures to linear space when tone-map + gamma is enabled
+    if (uniforms.skyParams.z > 0.5)
+        texel.rgb = pow(max(texel.rgb, vec3(0.0)), vec3(2.2));
+    return texel;
+}
+
+// Compute triangle TBN on the fly (zero extra per-triangle buffer bytes) and perturb the shading normal
+vec3 ApplyNormalMap(GPURTTriangle tri, GPURTTriangleAttribs attr, GPUMaterial mat,
+                    float u, float v, vec3 geomNormal, vec3 shadingNormal) {
+    if (uniforms.skyParams.w < 0.5 || mat.texInfo.z < 0 || mat.transmittance.a <= 1e-4)
+        return shadingNormal;
+
+    float w = 1.0 - u - v;
+    vec2 uv = w * attr.uv01.xy + u * attr.uv01.zw + v * attr.uv2;
+    // Normal maps store linear tangent vectors (never apply sRGB decode)
+    vec3 mapN = textureLod(sceneTextures, vec3(uv, float(mat.texInfo.z)), 0.0).xyz * 2.0 - 1.0;
+    mapN.xy *= mat.transmittance.a;
+    float mapLen = length(mapN);
+    if (mapLen < 1e-5)
+        return shadingNormal;
+    mapN /= mapLen;
+
+    vec3 e1 = tri.v1.xyz - tri.v0.xyz;
+    vec3 e2 = tri.v2.xyz - tri.v0.xyz;
+    vec2 duv1 = attr.uv01.zw - attr.uv01.xy;
+    vec2 duv2 = attr.uv2 - attr.uv01.xy;
+    float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) < 1e-8)
+        return shadingNormal;
+
+    float invDet = 1.0 / det;
+    vec3 T = (e1 * duv2.y - e2 * duv1.y) * invDet;
+    vec3 B = (e2 * duv1.x - e1 * duv2.x) * invDet;
+
+    // Gram-Schmidt orthogonalize T and B independently so mirrored UVs (det < 0) preserve handedness
+    T -= shadingNormal * dot(shadingNormal, T);
+    float tLen = length(T);
+    if (tLen < 1e-6)
+        return shadingNormal;
+    T /= tLen;
+
+    B -= shadingNormal * dot(shadingNormal, B) + T * dot(T, B);
+    float bLen = length(B);
+    if (bLen < 1e-6)
+        return shadingNormal;
+    B /= bLen;
+
+    vec3 perturbed = normalize(T * mapN.x + B * mapN.y + shadingNormal * mapN.z);
+    // Keep perturbed shading normal in the visible geometric hemisphere so grazing bumps never invert bounces
+    if (dot(perturbed, geomNormal) <= 0.0)
+        perturbed = normalize(perturbed - geomNormal * (dot(perturbed, geomNormal) - 0.02));
+    return perturbed;
+}
+
+HitRecord TraceClosest(Ray ray, float maxT, bool countTests, out uint aabbTests) {
+    aabbTests = 0u;
+    float traveled = 0.0;
+    float remainingT = maxT;
+    Ray segRay = ray;
+
+    // March past up to 8 alpha-cutout hits (leaves/chains) while keeping total distance from ray.origin
+    for (int step = 0; step < 8; step++) {
+        uint stepTests = 0u;
+        HitRecord hit = TraverseBVH(segRay, remainingT, false, countTests && (step == 0), stepTests);
+        if (step == 0)
+            aabbTests = stepTests;
+        if (!hit.hit)
+            return hit;
+
+        GPURTTriangleAttribs attr = triAttribs[hit.triIndex];
+        GPUMaterial mat = materials[attr.materialIndex];
+        if (mat.texInfo.y != 0 && mat.texInfo.x >= 0) {
+            vec4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v);
+            if (texel.a < 0.5) {
+                float stepT = hit.t + 1e-4;
+                if (stepT >= remainingT) {
+                    hit.hit = false;
+                    return hit;
+                }
+                traveled += stepT;
+                remainingT -= stepT;
+                segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+                continue;
+            }
+        }
+
+        hit.t += traveled;
+        return hit;
+    }
+
+    HitRecord miss;
+    miss.t = maxT;
+    miss.u = 0.0;
+    miss.v = 0.0;
+    miss.triIndex = -1;
+    miss.hit = false;
+    return miss;
+}
+
+vec3 ShadowVisibility(Ray ray, float maxDist) {
+    vec3 visibility = vec3(1.0);
+    float remainingT = maxDist;
+    Ray segRay = ray;
+
+    // March past up to 8 alpha-cutout or transmissive layers instead of stopping on any hit
+    for (int step = 0; step < 8; step++) {
+        if (remainingT <= 1e-5)
+            return visibility;
+
+        uint dummyTests = 0u;
+        HitRecord hit = TraverseBVH(segRay, remainingT, false, false, dummyTests);
+        if (!hit.hit)
+            return visibility;
+
+        GPURTTriangleAttribs attr = triAttribs[hit.triIndex];
+        GPUMaterial mat = materials[attr.materialIndex];
+        if (mat.texInfo.y != 0 && mat.texInfo.x >= 0) {
+            vec4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v);
+            if (texel.a < 0.5) {
+                float stepT = hit.t + max(uniforms.shadowBias, 5e-4);
+                if (stepT >= remainingT)
+                    return visibility;
+                remainingT -= stepT;
+                segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+                continue;
+            }
+        }
+
+        float trans = clamp(mat.specular.a, 0.0, 1.0);
+        if (trans <= 1e-4)
+            return vec3(0.0); // Hit an opaque blocker
+
+        visibility *= trans * mat.transmittance.rgb;
+        if (max(visibility.r, max(visibility.g, visibility.b)) < 1e-3)
+            return vec3(0.0);
+
+        float stepT = hit.t + max(uniforms.shadowBias, 5e-4);
+        if (stepT >= remainingT)
+            return visibility;
+
+        remainingT -= stepT;
+        segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+    }
+
+    return vec3(0.0);
+}
+
+vec3 SampleSky(vec3 dir, bool includeSunDisc) {
+    if (uniforms.skyParams.x < 0.5)
+        return vec3(0.08, 0.10, 0.14);
+
+    vec3 groundColor = vec3(0.18, 0.16, 0.14);
+    vec3 horizonColor = vec3(0.72, 0.84, 0.96);
+    vec3 zenithColor = vec3(0.22, 0.48, 0.88);
+
+    vec3 sky = (dir.y >= 0.0)
+                   ? mix(horizonColor, zenithColor, pow(clamp(dir.y, 0.0, 1.0), 0.55))
+                   : mix(horizonColor, groundColor, clamp(-dir.y * 2.0, 0.0, 1.0));
+
+    // Only draw the sharp sun disc on camera/mirror/glass rays so diffuse GI avoids fireflies
+    if (includeSunDisc && uniforms.sunDir.w > 0.5) {
+        float sunDot = max(dot(normalize(dir), normalize(uniforms.sunDir.xyz)), 0.0);
+        sky += uniforms.sunColorIntensity.rgb * uniforms.sunColorIntensity.a * pow(sunDot, 256.0) * 2.0;
+        sky += uniforms.sunColorIntensity.rgb * uniforms.sunColorIntensity.a * pow(sunDot, 16.0) * 0.12;
+    }
+
+    return sky * uniforms.skyParams.y;
+}
+
+vec3 ShadeDirect(vec3 hitPoint, vec3 geomNormal, vec3 normal, vec3 kd, inout uint rngState) {
+    vec3 color = (uniforms.diffuseGI == 0u) ? (kd * uniforms.ambientStrength) : vec3(0.0);
+
+    // 1. Directional Sun light (shines through transparent stained glass / windows too)
+    if (uniforms.sunDir.w > 0.5 && uniforms.sunColorIntensity.a > 0.0) {
+        vec3 sunL = normalize(uniforms.sunDir.xyz);
+        float NdotL = dot(normal, sunL);
+        if (NdotL > 0.0) {
+            vec3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+            Ray sunRay = MakeRay(shadowOrigin, sunL);
+            vec3 vis = ShadowVisibility(sunRay, 1e30);
+            if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                color += (kd / 3.14159265) * uniforms.sunColorIntensity.rgb *
+                         uniforms.sunColorIntensity.a * vis * NdotL;
+            }
+        }
+    }
+
+    // 2. Optional camera headlamp for exploring dark interiors
+    if (uniforms.headlampIntensity > 0.0) {
+        vec3 toCam = uniforms.cameraPos.xyz - hitPoint;
+        float camDist = length(toCam);
+        if (camDist > 1e-5) {
+            vec3 camDir = toCam / camDist;
+            float NdotL = dot(normal, camDir);
+            if (NdotL > 0.0) {
+                vec3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+                vec3 shadowToCam = uniforms.cameraPos.xyz - shadowOrigin;
+                float shadowDist = length(shadowToCam);
+                if (shadowDist > 1e-5) {
+                    Ray headRay = MakeRay(shadowOrigin, shadowToCam / shadowDist);
+                    vec3 vis = ShadowVisibility(headRay, max(shadowDist - 1e-4, 0.0));
+                    if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                        float atten = uniforms.headlampIntensity / max(camDist * camDist, 0.05);
+                        color += kd * vis * NdotL * atten;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Emissive area lights (soft shadows) or fallback point lights
+    if (uniforms.useAreaLights != 0u && uniforms.emissiveCount > 0u) {
+        uint eIdx = min(uint(NextFloat(rngState) * float(uniforms.emissiveCount)),
+                        uniforms.emissiveCount - 1u);
+        uint lightTriIdx = emissiveIndices[eIdx];
+
+        GPURTTriangle lt = triangles[lightTriIdx];
+        GPURTTriangleAttribs la = triAttribs[lightTriIdx];
+        vec3 ke = materials[la.materialIndex].emission.rgb;
+
+        // Uniform random barycentric point on the triangle
+        float r1 = sqrt(NextFloat(rngState));
+        float r2 = NextFloat(rngState);
+        vec3 lightPos = (1.0 - r1) * lt.v0.xyz + (r1 * (1.0 - r2)) * lt.v1.xyz +
+                        (r1 * r2) * lt.v2.xyz;
+
+        vec3 crossArea = cross(lt.v1.xyz - lt.v0.xyz, lt.v2.xyz - lt.v0.xyz);
+        float dblArea = length(crossArea);
+        if (dblArea > 1e-8) {
+            float area = 0.5 * dblArea;
+            vec3 lightNormal = crossArea / dblArea;
+
+            vec3 toLight = lightPos - hitPoint;
+            float distSq = dot(toLight, toLight);
+            float lightDist = sqrt(distSq);
+            if (lightDist > 1e-5) {
+                vec3 lightDir = toLight / lightDist;
+                float NdotL = dot(normal, lightDir);
+                float cosLight = dot(lightNormal, -lightDir);
+                if (NdotL > 0.0 && cosLight > 0.0) {
+                    vec3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+                    vec3 shadowToLight = lightPos - shadowOrigin;
+                    float shadowDist = length(shadowToLight);
+                    if (shadowDist > 1e-4) {
+                        Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
+                        vec3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-3, 0.0));
+                        if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                            float pdfInv = float(uniforms.emissiveCount) * area;
+                            float geomTerm = (NdotL * cosLight) / max(distSq, 0.01);
+                            color += (kd / 3.14159265) * ke * vis * geomTerm * pdfInv;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint i = 0u; i < uniforms.lightCount; i++) {
+            GPUPointLight light = lights[i];
+            vec3 toLight = light.position.xyz - hitPoint;
+            float lightDist = length(toLight);
+            if (lightDist <= 1e-6)
+                continue;
+
+            vec3 lightDir = toLight / lightDist;
+            float NdotL = dot(normal, lightDir);
+            if (NdotL <= 0.0)
+                continue;
+
+            vec3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
+            vec3 shadowToLight = light.position.xyz - shadowOrigin;
+            float shadowDist = length(shadowToLight);
+            if (shadowDist <= 1e-6)
+                continue;
+
+            Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
+            vec3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-4, 0.0));
+            if (max(vis.r, max(vis.g, vis.b)) <= 0.0)
+                continue;
+
+            // Clamp minimum distance squared so points touching a light don't blow up 1/r^2
+            float attenuation = light.colorIntensity.w / max(lightDist * lightDist, 0.05);
+            color += kd * light.colorIntensity.rgb * vis * NdotL * attenuation;
+        }
+    }
+
+    return color;
+}
+
+vec3 HeatmapColor(uint tests) {
+    float t = clamp(float(tests) / 64.0, 0.0, 1.0);
+    if (t < 0.33)
+        return mix(vec3(0.05, 0.10, 0.40), vec3(0.0, 0.85, 0.55), t / 0.33);
+    if (t < 0.66)
+        return mix(vec3(0.0, 0.85, 0.55), vec3(1.0, 0.90, 0.10), (t - 0.33) / 0.33);
+    return mix(vec3(1.0, 0.90, 0.10), vec3(1.0, 0.15, 0.05), (t - 0.66) / 0.34);
+}
+
+bool IsPointOnAABBEdge(vec3 p, vec3 bMin, vec3 bMax, float t) {
+    vec3 extent = bMax - bMin;
+    float baseEps = clamp(0.0025 * t, 0.0004, 0.012);
+    vec3 axisEps = max(min(vec3(baseEps), extent * 0.15), vec3(1e-4));
+    vec3 d = min(abs(p - bMin), abs(p - bMax));
+    int nearAxes = int(d.x < axisEps.x) + int(d.y < axisEps.y) + int(d.z < axisEps.z);
+    return nearAxes >= 2;
+}
+
+bool RayHitsAABBEdges(Ray ray, vec3 bMin, vec3 bMax, float maxT) {
+    vec3 t0 = (bMin - ray.origin) * ray.invDir;
+    vec3 t1 = (bMax - ray.origin) * ray.invDir;
+    vec3 tSmall = min(t0, t1);
+    vec3 tLarge = max(t0, t1);
+
+    float tEnter = max(max(tSmall.x, tSmall.y), tSmall.z);
+    float tExit = min(min(tLarge.x, tLarge.y), tLarge.z);
+    if (tEnter > tExit || tExit <= 0.0)
+        return false;
+
+    if (tEnter > 1e-4 && tEnter <= maxT + 1e-3) {
+        vec3 pEnter = ray.origin + ray.dir * tEnter;
+        if (IsPointOnAABBEdge(pEnter, bMin, bMax, tEnter))
+            return true;
+    }
+    if (tExit > 1e-4 && tExit <= maxT + 1e-3) {
+        vec3 pExit = ray.origin + ray.dir * tExit;
+        if (IsPointOnAABBEdge(pExit, bMin, bMax, tExit))
+            return true;
+    }
+    return false;
+}
+
+bool TraceBVHBounds(Ray ray, float maxT, uint maxDepth) {
+    // bvhDebugDepth is capped at 12 in UI, so DFS depth needs at most 13 stack slots
+    int stackNode[16];
+    uint stackDepth[16];
+    int stackPtr = 0;
+
+    float tRoot = 0.0;
+    if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz, bvhNodes[0].boundsMax.xyz, maxT + 1e-3, tRoot))
+        return false;
+
+    stackNode[stackPtr] = 0;
+    stackDepth[stackPtr] = 0u;
+    stackPtr++;
+
+    while (stackPtr > 0) {
+        stackPtr--;
+        int nodeIdx = stackNode[stackPtr];
+        uint depth = stackDepth[stackPtr];
+        GPUBVHNode node = bvhNodes[nodeIdx];
+
+        if (depth == maxDepth || node.triangleCount > 0) {
+            if (RayHitsAABBEdges(ray, node.boundsMin.xyz, node.boundsMax.xyz, maxT))
+                return true;
+            continue;
+        }
+
+        int left = node.leftChild;
+        int right = node.rightChild;
+        float tDummy = 0.0;
+        if (left > 0 && stackPtr < 16 &&
+            IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
+                          bvhNodes[left].boundsMax.xyz, maxT + 1e-3, tDummy)) {
+            stackNode[stackPtr] = left;
+            stackDepth[stackPtr] = depth + 1u;
+            stackPtr++;
+        }
+        if (right > 0 && stackPtr < 16 &&
+            IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
+                          bvhNodes[right].boundsMax.xyz, maxT + 1e-3, tDummy)) {
+            stackNode[stackPtr] = right;
+            stackDepth[stackPtr] = depth + 1u;
+            stackPtr++;
+        }
+    }
+
+    return false;
+}
+
+float SchlickFresnel(float cosine, float eta) {
+    float r0 = (1.0 - eta) / (1.0 + eta);
+    r0 = r0 * r0;
+    return r0 + (1.0 - r0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+}
+
+vec3 TraceScene(Ray ray, inout uint rngState, out float primaryHitT) {
+    primaryHitT = 1e30;
+
+    vec3 accumColor = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    bool wasSpecularBounce = false;
+
+    for (uint bounce = 0u; bounce <= uniforms.maxBounces; bounce++) {
+        uint aabbTests = 0u;
+        bool countTests = (bounce == 0u && uniforms.debugMode == 4u);
+        HitRecord hit = TraceClosest(ray, 1e30, countTests, aabbTests);
+
+        if (bounce == 0u) {
+            primaryHitT = hit.hit ? hit.t : 1e30;
+
+            if (uniforms.debugMode == 4u) { // BVH Heatmap (includes misses)
+                accumColor = HeatmapColor(aabbTests);
+                break;
+            }
+            if (uniforms.debugMode == 3u) { // Depth
+                accumColor = hit.hit ? vec3(1.0 / (1.0 + hit.t * 0.5)) : vec3(0.0);
+                break;
+            }
+        }
+
+        if (!hit.hit) {
+            bool includeSunDisc = (bounce == 0u || wasSpecularBounce);
+            accumColor += throughput * SampleSky(ray.dir, includeSunDisc);
+            break;
+        }
+
+        GPURTTriangle tri = triangles[hit.triIndex];
+        GPURTTriangleAttribs attr = triAttribs[hit.triIndex];
+        GPUMaterial mat = materials[attr.materialIndex];
+        vec4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v);
+
+        // Compute geometric normal once on the winning hit instead of storing it per triangle
+        vec3 crossN = cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz);
+        float crossLen = length(crossN);
+        vec3 rawGeomNormal = crossLen > 1e-8 ? (crossN / crossLen) : vec3(0.0, 1.0, 0.0);
+
+        // Keep outward orientation before flipping so we know entry vs exit
+        bool frontFace = dot(ray.dir, rawGeomNormal) < 0.0;
+        vec3 geomNormal = frontFace ? rawGeomNormal : -rawGeomNormal;
+
+        float w = 1.0 - hit.u - hit.v;
+        vec3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
+        vec3 normal = length(nRaw) > 1e-6 ? normalize(nRaw) : rawGeomNormal;
+        if (dot(normal, ray.dir) > 0.0)
+            normal = -normal;
+        normal = ApplyNormalMap(tri, attr, mat, hit.u, hit.v, geomNormal, normal);
+
+        // Primary-hit Albedo / Normals debug visualizations (skip bouncing)
+        if (bounce == 0u && uniforms.debugMode != 0u) {
+            if (uniforms.debugMode == 1u) {
+                float maxEmit = max(mat.emission.r, max(mat.emission.g, mat.emission.b));
+                if (maxEmit > 0.0)
+                    accumColor = mat.emission.rgb;
+                else if (mat.specular.a > 0.5)
+                    accumColor = mat.transmittance.rgb;
+                else
+                    accumColor = max(mat.albedo.rgb * texel.rgb, mat.specular.rgb);
+
+                break;
+            }
+
+            accumColor = normal * 0.5 + 0.5;
+            break;
+        }
+
+        vec3 hitPoint = ray.origin + ray.dir * hit.t;
+
+        vec3 kd = mat.albedo.rgb * texel.rgb;
+        vec3 ks = mat.specular.rgb;
+        vec3 ke = mat.emission.rgb;
+        vec3 tf = mat.transmittance.rgb;
+        float roughness = clamp(mat.albedo.a, 0.0, 1.0);
+        float transmission = clamp(mat.specular.a, 0.0, 1.0);
+        float ior = max(mat.emission.a, 1.0);
+
+        // Avoid double-counting emitters already sampled by NEE on diffuse bounces;
+        // still count direct camera hits (bounce == 0) and mirror/glass caustics (wasSpecularBounce).
+        if (bounce == 0u || wasSpecularBounce ||
+            uniforms.useAreaLights == 0u || uniforms.emissiveCount == 0u) {
+            accumColor += throughput * ke;
+        }
+
+        // 1. Dielectric transmission (Fresnel reflection vs Snell refraction)
+        if (transmission > 0.0 && NextFloat(rngState) < transmission) {
+            float eta = frontFace ? (1.0 / ior) : ior;
+
+            float cosTheta = min(dot(-ray.dir, normal), 1.0);
+            float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+            bool cannotRefract = (eta * sinTheta) > 1.0;
+
+            float fresnel = 0.0;
+            if (ior > 1.0001) {
+                // Schlick expects the cosine in the lower-IOR medium (air) so reflectance reaches 1.0 at the TIR angle
+                float cosFresnel = cosTheta;
+                if (!frontFace && !cannotRefract) {
+                    cosFresnel = sqrt(max(0.0, 1.0 - eta * eta * (1.0 - cosTheta * cosTheta)));
+                }
+                fresnel = cannotRefract ? 1.0 : SchlickFresnel(cosFresnel, eta);
+            }
+
+            bool doReflect = cannotRefract || (fresnel > NextFloat(rngState));
+
+            vec3 scatterDir;
+            vec3 rayOffset;
+            if (doReflect) {
+                scatterDir = reflect(ray.dir, normal);
+                if (dot(scatterDir, geomNormal) <= 0.0)
+                    scatterDir = reflect(ray.dir, geomNormal);
+                rayOffset = geomNormal * uniforms.shadowBias;
+            } else {
+                scatterDir = refract(ray.dir, normal, eta);
+                // Smooth normals at grazing silhouettes can send a refracted ray back onto the entry side
+                if (dot(scatterDir, geomNormal) >= 0.0)
+                    scatterDir = refract(ray.dir, geomNormal, eta);
+
+                if (length(scatterDir) < 1e-6) {
+                    // Flat-triangle fallback hit TIR: reflect on the incoming side instead of launching a zero ray
+                    doReflect = true;
+                    scatterDir = reflect(ray.dir, geomNormal);
+                    rayOffset = geomNormal * uniforms.shadowBias;
+                } else {
+                    scatterDir = normalize(scatterDir);
+                    // Step across the surface (-geomNormal) so the transmitted ray won't self-hit this triangle
+                    rayOffset = -geomNormal * uniforms.shadowBias;
+                    // Apply transmission filter only on entry so closed volumes don't square Tf
+                    if (frontFace)
+                        throughput *= tf;
+                }
+            }
+
+            if (roughness > 0.0) {
+                float roughSq = roughness * roughness;
+                vec3 candidate = normalize(scatterDir + roughSq * RandomUnitVector(rngState));
+                if ((doReflect && dot(candidate, geomNormal) > 0.0) ||
+                    (!doReflect && dot(candidate, geomNormal) < 0.0)) {
+                    scatterDir = candidate;
+                }
+            }
+
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4)
+                break;
+
+            wasSpecularBounce = true;
+            ray = MakeRay(hitPoint + rayOffset, scatterDir);
+            continue;
+        }
+
+        // 2. Opaque surface: energy-conserving Diffuse (Kd) + Glossy/Mirror (Ks)
+        float maxSum = max(kd.r + ks.r, max(kd.g + ks.g, kd.b + ks.b));
+        if (maxSum > 1.0) {
+            kd /= maxSum;
+            ks /= maxSum;
+        }
+
+        accumColor += throughput * ShadeDirect(hitPoint, geomNormal, normal, kd, rngState);
+
+        float diffEnergy = max(kd.r, max(kd.g, kd.b));
+        float specEnergy = max(ks.r, max(ks.g, ks.b));
+
+        if (uniforms.diffuseGI == 0u) {
+            if (specEnergy <= 1e-4)
+                break;
+
+            // Multiply deterministically on early bounces (avoiding 5x grain spikes while moving);
+            // apply Russian Roulette only at bounce >= 2, and cut off paths below 1% energy.
+            throughput *= ks;
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01)
+                break;
+
+            if (bounce >= 2u) {
+                float continueProb = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+                if (NextFloat(rngState) >= continueProb)
+                    break;
+                throughput /= continueProb;
+            }
+
+            vec3 perfectDir = reflect(ray.dir, normal);
+            if (dot(perfectDir, geomNormal) <= 0.0)
+                perfectDir = reflect(ray.dir, geomNormal);
+
+            vec3 reflectDir = perfectDir;
+            if (roughness > 0.0) {
+                float roughSq = roughness * roughness;
+                vec3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+                if (dot(candidate, geomNormal) > 0.0)
+                    reflectDir = candidate;
+            }
+
+            wasSpecularBounce = true;
+            ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+            continue;
+        }
+
+        // Full path-traced GI: choose indirect Diffuse bounce vs Specular bounce
+        float totalEnergy = diffEnergy + specEnergy;
+        if (totalEnergy <= 1e-4)
+            break;
+
+        float specProb = specEnergy / totalEnergy;
+        if (NextFloat(rngState) < specProb) {
+            throughput *= ks / specProb;
+            vec3 perfectDir = reflect(ray.dir, normal);
+            if (dot(perfectDir, geomNormal) <= 0.0)
+                perfectDir = reflect(ray.dir, geomNormal);
+
+            vec3 reflectDir = perfectDir;
+            if (roughness > 0.0) {
+                float roughSq = roughness * roughness;
+                vec3 candidate = normalize(perfectDir + roughSq * RandomUnitVector(rngState));
+                if (dot(candidate, geomNormal) > 0.0)
+                    reflectDir = candidate;
+            }
+
+            wasSpecularBounce = true;
+            ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
+        } else {
+            throughput *= kd / (1.0 - specProb);
+            vec3 bounceDir = normal + RandomUnitVector(rngState);
+            if (length(bounceDir) < 1e-6 || dot(bounceDir, geomNormal) <= 0.0)
+                bounceDir = geomNormal;
+            else
+                bounceDir = normalize(bounceDir);
+
+            wasSpecularBounce = false;
+            ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, bounceDir);
+        }
+
+        if (bounce >= 3u) {
+            float continueProb = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            if (NextFloat(rngState) >= continueProb)
+                break;
+            throughput /= continueProb;
+        }
+        if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4)
+            break;
+    }
+
+    return accumColor;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uniforms.width || gid.y >= uniforms.height)
+        return;
+
+    uint rngState = InitRngState(gid, uniforms.sampleCount);
+    vec2 jitter = (uniforms.jitterEnabled != 0u)
+                      ? (vec2(NextFloat(rngState), NextFloat(rngState)) - 0.5)
+                      : vec2(0.0);
+
+    // Pixel center + jitter -> NDC: X in [-1, 1], Y in [1, -1] (gid.y = 0 is top of image)
+    vec2 pixelCenter = vec2(gid) + 0.5 + jitter;
+    float ndcX = (2.0 * pixelCenter.x / float(uniforms.width)) - 1.0;
+    float ndcY = 1.0 - (2.0 * pixelCenter.y / float(uniforms.height));
+
+    float aspectRatio = float(uniforms.width) / float(uniforms.height);
+    float pixelCameraX = ndcX * aspectRatio * uniforms.tanHalfFov;
+    float pixelCameraY = ndcY * uniforms.tanHalfFov;
+
+    vec3 rayDir = normalize(pixelCameraX * uniforms.cameraRight.xyz +
+                            pixelCameraY * uniforms.cameraUp.xyz +
+                            uniforms.cameraForward.xyz);
+
+    Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
+    float primaryHitT = 1e30;
+    vec3 outColor = TraceScene(ray, rngState, primaryHitT);
+
+    if (uniforms.showBVHBounds != 0u &&
+        TraceBVHBounds(ray, primaryHitT, uniforms.bvhDebugDepth)) {
+        outColor = mix(outColor, vec3(0.1, 0.95, 0.25), 0.85);
+    }
+
+    // Sample 1 resets accumulation implicitly by skipping PrevAccum load (avoids clearing textures on CPU)
+    vec4 prevSum = (uniforms.sampleCount > 1u) ? imageLoad(PrevAccum, ivec2(gid)) : vec4(0.0);
+    vec4 newSum = prevSum + vec4(outColor, 1.0);
+    imageStore(nextAccum, ivec2(gid), newSum);
+
+    vec3 avgColor = newSum.rgb / float(max(uniforms.sampleCount, 1u));
+    imageStore(outTexture, ivec2(gid), vec4(avgColor, 1.0));
+}

@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <algorithm>
 #include <iostream>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <cmath>
@@ -112,8 +114,8 @@ void RenderApp::UpdateRTMaterialBuffer()
         gm.albedo = glm::vec4(mat.albedo, mat.roughness);
         gm.specular = glm::vec4(mat.specular, mat.transmission);
         gm.emission = glm::vec4(mat.emission, mat.ior);
-        gm.transmittance = glm::vec4(mat.transmittance, 0.0f);
-        gm.texInfo = glm::ivec4(mat.textureLayer, mat.alphaCutout ? 1 : 0, 0, 0);
+        gm.transmittance = glm::vec4(mat.transmittance, mat.normalStrength);
+        gm.texInfo = glm::ivec4(mat.textureLayer, mat.alphaCutout ? 1 : 0, mat.normalLayer, 0);
         gpuMats.push_back(gm);
     }
     
@@ -123,8 +125,8 @@ void RenderApp::UpdateRTMaterialBuffer()
         fallback.albedo = glm::vec4(0.8f, 0.8f, 0.8f, 1.0f);
         fallback.specular = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
         fallback.emission = glm::vec4(0.0f, 0.0f, 0.0f, 1.5f);
-        fallback.transmittance = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
-        fallback.texInfo = glm::ivec4(-1, 0, 0, 0);
+        fallback.transmittance = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
+        fallback.texInfo = glm::ivec4(-1, 0, -1, 0);
         gpuMats.push_back(fallback);
     }
 
@@ -177,7 +179,7 @@ void RenderApp::UploadRTResources()
     const auto &cpuTris = scene.GetTriangles();
     const auto &cpuMats = scene.GetMaterials();
 
-    // Split hot intersection positions (48 B) from cold shading attributes (64 B) in BVH order
+    // Split hot intersection positions (48 B) from cold shading attributes (80 B) in BVH order
     std::vector<app::GPURTTriangle> gpuTris;
     std::vector<app::GPURTTriangleAttribs> gpuAttribs;
     const auto &sortedIndices = bvh.GetSortedIndices();
@@ -294,9 +296,12 @@ bool RenderApp::CreateRayTracePipeline()
 {
     SDL_GPUDevice *gpu = ctx.GetDevice();
 
+    // Metal compute binding order (must match raytrace_main):
+    //   textures: [[texture(0)]] sampled array -> [[texture(1)]] readonly PrevAccum -> [[texture(2..3)]] readwrite outputs
+    //   buffers:  [[buffer(0)]] uniform RTUniforms -> [[buffer(1..6)]] readonly storage buffers
     rtComputePipeline = ShaderManager::LoadComputePipeline(
         gpu,
-        "shaders/raytrace.msl",
+        "raytrace",
         "raytrace_main",
         1,       // uniform buffers: RTUniforms at [[buffer(0)]]
         6,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4], triAttribs[5], emissive[6]
@@ -311,13 +316,13 @@ bool RenderApp::CreateRayTracePipeline()
 
     blitVertexShader = ShaderManager::LoadShader(
         gpu,
-        "shaders/blit.msl",
+        "blit",
         "blit_vertex",
         SDL_GPU_SHADERSTAGE_VERTEX,
         0);
     blitFragmentShader = ShaderManager::LoadShader(
         gpu,
-        "shaders/blit.msl",
+        "blit",
         "blit_fragment",
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         1,
@@ -717,7 +722,7 @@ bool RenderApp::CreatePipeline()
 {
     vertexShader = ShaderManager::LoadShader(
         ctx.GetDevice(),
-        "shaders/triangle.msl",
+        "triangle",
         "vertex_main",
         SDL_GPU_SHADERSTAGE_VERTEX,
         1 // 1 uniform buffer (VertexUniforms)
@@ -725,7 +730,7 @@ bool RenderApp::CreatePipeline()
 
     fragmentShader = ShaderManager::LoadShader(
         ctx.GetDevice(),
-        "shaders/triangle.msl",
+        "triangle",
         "fragment_main",
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         1, // 1 uniform buffer (FragmentUniforms / LightData)
@@ -818,6 +823,7 @@ void RenderApp::Run()
 
         if (bvhReady && !rtBuffersUploaded)
         {
+            // Worker thread never allocates GPU objects; finish joining here before uploading buffers on the main thread
             if (bvhBuildThread.joinable())
                 bvhBuildThread.join();
 
@@ -969,6 +975,8 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
             ResetRTAccumulation();
         if (ImGui::Checkbox("Area Lights (Soft Shadows)", &rtUseAreaLights))
             ResetRTAccumulation();
+        if (ImGui::Checkbox("Normal Mapping", &rtNormalMapsEnabled))
+            ResetRTAccumulation();
         ImGui::SliderInt("Max Samples", &rtMaxSamples, 1, 4096);
 
         bool converged = (rtMaxSamples > 0) && (rtSampleCount >= static_cast<uint32_t>(rtMaxSamples));
@@ -1018,7 +1026,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
     }
     else
     {
-        if (ImGui::SliderFloat("Ambient", &rtAmbientStrngth, 0.0f, 0.5f))
+        if (ImGui::SliderFloat("Ambient", &rtAmbientStrength, 0.0f, 0.5f))
             ResetRTAccumulation();
 
         if (ImGui::Checkbox("Sky Dome", &rtSkyEnabled))
@@ -1082,7 +1090,7 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
                 ImGui::SameLine();
                 if (ImGui::Button("Remove"))
                 {
-                    pointLights.erase(pointLights.begin() + static_cast<ptrdiff_t>(i));
+                    pointLights.erase(pointLights.begin() + static_cast<std::ptrdiff_t>(i));
                     rtLightsDirty = true;
                     ImGui::TreePop();
                     ImGui::PopID();
@@ -1127,6 +1135,12 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
                 {
                     ImGui::TextDisabled("Texture Layer: %d", mat.textureLayer);
                     if (ImGui::Checkbox("Alpha Cutout", &mat.alphaCutout))
+                        rtMaterialsDirty = true;
+                }
+                if (mat.normalLayer >= 0)
+                {
+                    ImGui::TextDisabled("Normal Layer: %d", mat.normalLayer);
+                    if (ImGui::SliderFloat("Normal Strength", &mat.normalStrength, 0.0f, 2.0f, "%.2f"))
                         rtMaterialsDirty = true;
                 }
 
@@ -1219,7 +1233,7 @@ SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes
 
     if (!gpuBuffer)
     {
-        std::cerr << "SDL_CreateBuffer failed: " << SDL_GetError() << "\n";
+        std::cerr << "SDL_CreateGPUBuffer failed: " << SDL_GetError() << "\n";
         return nullptr;
     }
 
@@ -1238,7 +1252,7 @@ SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes
     void *mapped = SDL_MapGPUTransferBuffer(gpu, transfer, false);
     if (!mapped)
     {
-        std::cerr << "SDL_MapGPUTransferBuffer faliled: " << SDL_GetError() << "\n";
+        std::cerr << "SDL_MapGPUTransferBuffer failed: " << SDL_GetError() << "\n";
         SDL_ReleaseGPUTransferBuffer(gpu, transfer);
         SDL_ReleaseGPUBuffer(gpu, gpuBuffer);
         return nullptr;
@@ -1249,7 +1263,7 @@ SDL_GPUBuffer *RenderApp::CreateStorageBuffer(const void *data, size_t sizeBytes
     SDL_GPUCommandBuffer *cmdBuf = SDL_AcquireGPUCommandBuffer(gpu);
     if (!cmdBuf)
     {
-        std::cerr << "SDL_AcqureGPUCommandBuffer failed: " << SDL_GetError() << "\n";
+        std::cerr << "SDL_AcquireGPUCommandBuffer failed: " << SDL_GetError() << "\n";
         SDL_ReleaseGPUTransferBuffer(gpu, transfer);
         SDL_ReleaseGPUBuffer(gpu, gpuBuffer);
         return nullptr;
@@ -1313,7 +1327,7 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
         uniforms.lightCount = rtLightCount;
         uniforms.tanHalfFov = std::tan(glm::radians(camera.fov) * 0.5f);
         uniforms.debugMode = static_cast<uint32_t>(rtDebugMode);
-        uniforms.ambientStrength = rtAmbientStrngth;
+        uniforms.ambientStrength = rtAmbientStrength;
         uniforms.shadowBias = rtShadowBias;
         uniforms.sampleCount = rtSampleCount;
         uniforms.jitterEnabled = rtJitterEnabled ? 1u : 0u;
@@ -1334,9 +1348,10 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
             rtSkyEnabled ? 1.0f : 0.0f,
             rtSkyIntensity,
             (mainLight.lightParams.y > 0.5f) ? 1.0f : 0.0f,
-            0.0f);
+            rtNormalMapsEnabled ? 1.0f : 0.0f);
 
-        // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
+        // Ping-pong accumulation textures: sample/read PrevAccum[readIdx] while writing nextAccum[writeIdx].
+        // Keep cycle = false on nextAccum so Metal preserves prior sample sums rather than reallocating garbage.
         SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};
         rwTexBindings[0].texture = rtAccumTextures[writeIdx];
         rwTexBindings[0].mip_level = 0;

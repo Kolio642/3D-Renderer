@@ -23,8 +23,8 @@ struct GPUMaterial {
   float4 albedo;         // rgb = Kd, a = roughness
   float4 specular;       // rgb = Ks, a = transmission
   float4 emission;       // rgb = Ke, a = IOR
-  float4 transmittance;  // rgb = Tf, a = unused
-  int4 texInfo;          // x = textureLayer (-1 = none), y = alphaCutout (0/1)
+  float4 transmittance;  // rgb = Tf, a = normalStrength
+  int4 texInfo;          // x = diffuseLayer (-1 = none), y = alphaCutout (0/1), z = normalLayer (-1 = none), w = unused
 };
 
 struct GPUPointLight {
@@ -245,7 +245,8 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests,
       }
 
       if (hitLeft && hitRight) {
-        // Push farther child first so the nearer child is popped first
+        // Push farther child first so the LIFO stack pops the nearer child next;
+        // shrinking closest.t early lets the (nodeT > closest.t) check prune the far child.
         int nearChild = (tLeft < tRight) ? left : right;
         float tNear = (tLeft < tRight) ? tLeft : tRight;
         int farChild = (tLeft < tRight) ? right : left;
@@ -289,9 +290,65 @@ float4 SampleMaterialTexture(device const GPURTTriangleAttribs &attr,
   float w = 1.0f - u - v;
   float2 uv = w * attr.uv01.xy + u * attr.uv01.zw + v * attr.uv2;
   float4 texel = sceneTextures.sample(texSampler, uv, uint(mat.texInfo.x));
+  // Match triangle.msl: convert sRGB albedo textures to linear space when tone-map + gamma is enabled
   if (uniforms.skyParams.z > 0.5f)
     texel.rgb = pow(max(texel.rgb, 0.0f), float3(2.2f));
   return texel;
+}
+
+// Compute triangle TBN on the fly (zero extra per-triangle buffer bytes) and perturb the shading normal
+float3 ApplyNormalMap(device const GPURTTriangle &tri,
+                      device const GPURTTriangleAttribs &attr,
+                      device const GPUMaterial &mat,
+                      float u, float v,
+                      float3 geomNormal,
+                      float3 shadingNormal,
+                      constant RTUniforms &uniforms,
+                      texture2d_array<float> sceneTextures,
+                      sampler texSampler) {
+  if (uniforms.skyParams.w < 0.5f || mat.texInfo.z < 0 || mat.transmittance.a <= 1e-4f)
+    return shadingNormal;
+
+  float w = 1.0f - u - v;
+  float2 uv = w * attr.uv01.xy + u * attr.uv01.zw + v * attr.uv2;
+  // Normal maps store linear tangent vectors (never apply sRGB decode)
+  float3 mapN = sceneTextures.sample(texSampler, uv, uint(mat.texInfo.z)).xyz * 2.0f - 1.0f;
+  mapN.xy *= mat.transmittance.a;
+  float mapLen = length(mapN);
+  if (mapLen < 1e-5f)
+    return shadingNormal;
+  mapN /= mapLen;
+
+  float3 e1 = tri.v1.xyz - tri.v0.xyz;
+  float3 e2 = tri.v2.xyz - tri.v0.xyz;
+  float2 duv1 = attr.uv01.zw - attr.uv01.xy;
+  float2 duv2 = attr.uv2 - attr.uv01.xy;
+  float det = duv1.x * duv2.y - duv1.y * duv2.x;
+  if (abs(det) < 1e-8f)
+    return shadingNormal;
+
+  float invDet = 1.0f / det;
+  float3 T = (e1 * duv2.y - e2 * duv1.y) * invDet;
+  float3 B = (e2 * duv1.x - e1 * duv2.x) * invDet;
+
+  // Gram-Schmidt orthogonalize T and B independently so mirrored UVs (det < 0) preserve handedness
+  T -= shadingNormal * dot(shadingNormal, T);
+  float tLen = length(T);
+  if (tLen < 1e-6f)
+    return shadingNormal;
+  T /= tLen;
+
+  B -= shadingNormal * dot(shadingNormal, B) + T * dot(T, B);
+  float bLen = length(B);
+  if (bLen < 1e-6f)
+    return shadingNormal;
+  B /= bLen;
+
+  float3 perturbed = normalize(T * mapN.x + B * mapN.y + shadingNormal * mapN.z);
+  // Keep perturbed shading normal in the visible geometric hemisphere so grazing bumps never invert bounces
+  if (dot(perturbed, geomNormal) <= 0.0f)
+    perturbed = normalize(perturbed - geomNormal * (dot(perturbed, geomNormal) - 0.02f));
+  return perturbed;
 }
 
 HitRecord TraceClosest(Ray ray, float maxT, bool countTests,
@@ -717,6 +774,18 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     float crossLen = length(crossN);
     float3 rawGeomNormal = crossLen > 1e-8f ? (crossN / crossLen) : float3(0.0f, 1.0f, 0.0f);
 
+    // Keep outward orientation before flipping so we know entry vs exit
+    bool frontFace = dot(ray.dir, rawGeomNormal) < 0.0f;
+    float3 geomNormal = frontFace ? rawGeomNormal : -rawGeomNormal;
+
+    float w = 1.0f - hit.u - hit.v;
+    float3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
+    float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
+    if (dot(normal, ray.dir) > 0.0f)
+      normal = -normal;
+    normal = ApplyNormalMap(tri, attr, mat, hit.u, hit.v, geomNormal, normal,
+                            uniforms, sceneTextures, texSampler);
+
     // Primary-hit Albedo / Normals debug visualizations (skip bouncing)
     if (bounce == 0 && uniforms.debugMode != 0u) {
       if (uniforms.debugMode == 1u) {
@@ -731,25 +800,11 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
         break;
       }
 
-      float w = 1.0f - hit.u - hit.v;
-      float3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
-      float3 dbgNormal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
-
-      accumColor = dbgNormal * 0.5f + 0.5f;
+      accumColor = normal * 0.5f + 0.5f;
       break;
     }
 
     float3 hitPoint = ray.origin + ray.dir * hit.t;
-
-    // Keep outward orientation before flipping so we know entry vs exit
-    bool frontFace = dot(ray.dir, rawGeomNormal) < 0.0f;
-    float3 geomNormal = frontFace ? rawGeomNormal : -rawGeomNormal;
-
-    float w = 1.0f - hit.u - hit.v;
-    float3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
-    float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
-    if (dot(normal, ray.dir) > 0.0f)
-      normal = -normal;
 
     float3 kd = mat.albedo.rgb * texel.rgb;
     float3 ks = mat.specular.rgb;

@@ -49,11 +49,54 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${IMGUI_DIR}/backends
 )
 
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN>
+)
+
 target_link_libraries(${PROJECT_NAME} PRIVATE SDL3::SDL3 glm::glm)
 
-# Copy shaders next to the executable so "shaders/triangle.msl" resolves at runtime
+# Recompile Vulkan SPIR-V binaries automatically when GLSL sources change (if glslangValidator is present);
+# precompiled shaders/spv/*.spv remain checked in so machines without glslangValidator still build out of the box.
+find_program(GLSLANG_VALIDATOR glslangValidator)
+if(GLSLANG_VALIDATOR)
+    set(GLSL_SHADER_SOURCES
+        triangle.vert
+        triangle.frag
+        blit.vert
+        blit.frag
+        raytrace.comp
+    )
+    set(SPV_OUTPUTS "")
+    foreach(SHADER_FILE IN LISTS GLSL_SHADER_SOURCES)
+        set(IN_SHADER "${CMAKE_SOURCE_DIR}/shaders/glsl/${SHADER_FILE}")
+        set(OUT_SPV "${CMAKE_SOURCE_DIR}/shaders/spv/${SHADER_FILE}.spv")
+        add_custom_command(
+            OUTPUT "${OUT_SPV}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/shaders/spv"
+            COMMAND "${GLSLANG_VALIDATOR}" -V --target-env vulkan1.0 -o "${OUT_SPV}" "${IN_SHADER}"
+            DEPENDS "${IN_SHADER}"
+            COMMENT "Compiling SPIR-V shader ${SHADER_FILE}"
+            VERBATIM
+        )
+        list(APPEND SPV_OUTPUTS "${OUT_SPV}")
+    endforeach()
+    add_custom_target(compile_spirv_shaders DEPENDS ${SPV_OUTPUTS})
+    add_dependencies(${PROJECT_NAME} compile_spirv_shaders)
+endif()
+
+# Copy shaders (and runtime DLLs on Windows) next to the executable so relative shader paths resolve
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/shaders
         $<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders
 )
+
+if(WIN32)
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E
+            $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${PROJECT_NAME}>>,copy_if_different,true>
+            $<TARGET_RUNTIME_DLLS:${PROJECT_NAME}>
+            $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${PROJECT_NAME}>>,$<TARGET_FILE_DIR:${PROJECT_NAME}>,>
+        COMMAND_EXPAND_LISTS
+    )
+endif()

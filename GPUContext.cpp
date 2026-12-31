@@ -28,7 +28,8 @@ bool GPUContext::Initialize(const char* title, int w, int h) {
 #else
     constexpr bool debugMode = true;
 #endif
-    gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, debugMode, nullptr);
+    // Advertise both Metal (macOS) and SPIR-V (Vulkan on Linux/Windows) shader support
+    gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV, debugMode, nullptr);
     if (!gpu)
         return false;
 
@@ -36,7 +37,7 @@ bool GPUContext::Initialize(const char* title, int w, int h) {
         return false;
     windowClaimed = true;
 
-    std::cout << "GPU Device initialized succesfully using: " << SDL_GetGPUDeviceDriver(gpu) << '\n';
+    std::cout << "GPU Device initialized successfully using: " << SDL_GetGPUDeviceDriver(gpu) << '\n';
     
     return true;
 } 

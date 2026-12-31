@@ -1,22 +1,29 @@
 # 3DRenderer
 
-An interactive 3D graphics and GPU ray tracing playground for **macOS** built with C++, SDL3, Metal, GLM, and Dear ImGui.
+An interactive 3D rasterizer and progressive GPU path tracer for **macOS (Metal)**, **Linux (Vulkan)**, and **Windows (Vulkan)** built with C++, SDL3 GPU, GLM, and Dear ImGui.
 
 ---
 
-## Run Locally (macOS)
+## Run Locally
 
 ### 1. Install Prerequisites
 
-```bash
-xcode-select --install
-brew install cmake sdl3 glm
-```
+- **macOS (Metal):**
+  ```bash
+  xcode-select --install
+  brew install cmake sdl3 glm
+  ```
+- **Linux (Vulkan):** Install a Vulkan driver, CMake (`>= 3.24`), GLM, and SDL3 (`>= 3.2`) development packages.
+- **Windows (Vulkan):** Install a Vulkan-capable GPU driver, CMake (`>= 3.24`), and dependencies via [vcpkg](https://vcpkg.io/):
+  ```powershell
+  vcpkg install sdl3 glm
+  ```
 
-*(Requires macOS with Metal support and [Homebrew](https://brew.sh/).)*
+*(Precompiled Vulkan SPIR-V binaries are included under `shaders/spv/`, so a shader compiler is only required if you edit `shaders/glsl/`.)*
 
 ### 2. Clone, Build, and Run
 
+**macOS & Linux:**
 ```bash
 git clone https://github.com/Kolio642/3D-Renderer.git
 cd 3D-Renderer
@@ -25,7 +32,16 @@ cmake --build build -j
 ./build/3DRenderer
 ```
 
-Run `./build/3DRenderer` from the `3D-Renderer` folder so it finds `resources/` and `shaders/`.
+**Windows (PowerShell + vcpkg):**
+```powershell
+git clone https://github.com/Kolio642/3D-Renderer.git
+cd 3D-Renderer
+cmake -B build -DCMAKE_TOOLCHAIN_FILE=<path-to-vcpkg>\scripts\buildsystems\vcpkg.cmake
+cmake --build build --config Release
+.\build\Release\3DRenderer.exe
+```
+
+Run the executable from the `3D-Renderer` repository root so `resources/` and `shaders/` resolve cleanly.
 
 ---
 
@@ -46,9 +62,11 @@ Click anywhere on the 3D scene (outside the control panel) to look around. Press
 
 ## Features
 
-- **Rasterization & Ray Tracing:** Switch live between rasterization and progressive GPU ray tracing.
-- **Scene Switcher:** Swap between included scenes in `resources/`, or drop in your own `.obj` files.
-- **Live Controls:** Adjust point/directional lights, materials (`Diffuse`, `Mirror`, `Emissive`), bounces, samples, tone mapping, debug views, and camera settings.
+- **Rasterization & GPU Path Tracing:** Switch live between real-time rasterization and progressive GPU ray tracing powered by a binned SAH BVH built asynchronously on scene load (Metal `.msl` on macOS, Vulkan SPIR-V `.spv` on Linux and Windows).
+- **Physical Materials:** Supports diffuse + glossy lobes (`Kd`, `Ks`, `Ns`), dielectric glass and water refraction with Schlick Fresnel (`Ni`, `Tf`), and emissive surfaces (`Ke`).
+- **Textures, Cutouts & Normal Maps:** Renders `map_Kd` diffuse textures (with sRGB decoding), `map_d` alpha cutouts in both modes, and tangent-space/height normal maps (`map_Disp` / `map_bump`) with live strength and toggle controls.
+- **Global Illumination & Lighting:** Cosine-weighted indirect diffuse bounces with Russian Roulette, emissive area-light soft shadows, procedural sky/sun lighting, optional camera headlamp, point lights, and automatic interior/exterior default lighting.
+- **Scene Switcher & Debug Views:** Auto-discovers `.obj` files in `resources/` and provides live Dear ImGui controls for camera, lights, per-material tuning, tone mapping, BVH wireframe depth bounds, and `Lit` / `Albedo` / `Normals` / `Depth` / `BVH Heatmap` modes.
 
 ---
 

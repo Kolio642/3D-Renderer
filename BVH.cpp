@@ -130,7 +130,7 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
         return makeLeaf();
     }
 
-    // Evaluate 12-bin Surface Area Heuristic across all 3 axes
+    // Evaluate 12-bin Surface Area Heuristic across all 3 axes (linear O(N) per node vs O(N log N) full sort)
     constexpr int NUM_BINS = 12;
     struct Bin
     {
@@ -210,7 +210,7 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
         }
     }
 
-    // Stop early on small leaves when splitting costs more than testing triangles directly
+    // Stop early on small leaves when splitting (traversal overhead + child tests) costs more than testing directly
     float parentArea = HalfSurfaceArea(bMin, bMax);
     float leafCost = parentArea * static_cast<float>(count);
     float splitCost = 0.5f * parentArea + bestCost;

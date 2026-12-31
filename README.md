@@ -6,20 +6,17 @@ An interactive 3D rasterizer and progressive GPU path tracer for **macOS (Metal)
 
 ## Run Locally
 
-### 1. Install Prerequisites
+### 1. Prerequisites
 
 - **macOS (Metal):**
   ```bash
   xcode-select --install
   brew install cmake sdl3 glm
   ```
-- **Linux (Vulkan):** Install a Vulkan driver, CMake (`>= 3.24`), GLM, and SDL3 (`>= 3.2`) development packages.
-- **Windows (Vulkan):** Install a Vulkan-capable GPU driver, CMake (`>= 3.24`), and dependencies via [vcpkg](https://vcpkg.io/):
-  ```powershell
-  vcpkg install sdl3 glm
-  ```
+- **Windows (Vulkan):** [Git](https://git-scm.com/), [CMake (`>= 3.24`)](https://cmake.org/download/), **Visual Studio Build Tools** (*Desktop development with C++* workload only), and an up-to-date Vulkan-capable GPU driver (NVIDIA/AMD/Intel).
+- **Linux (Vulkan):** A Vulkan driver (`mesa-vulkan-drivers` or NVIDIA), CMake (`>= 3.24`), C++17 compiler, and X11/Wayland dev headers (plus `libsdl3-dev` / `libglm-dev` if available in your distro).
 
-*(Precompiled Vulkan SPIR-V binaries are included under `shaders/spv/`, so a shader compiler is only required if you edit `shaders/glsl/`.)*
+*(No `vcpkg` or Vulkan SDK needed: if system `SDL3` or `glm` are not found, CMake automatically fetches lightweight archives (~20 MB total) and links `SDL3` statically. Precompiled SPIR-V shaders are already checked into `shaders/spv/`.)*
 
 ### 2. Clone, Build, and Run
 
@@ -32,16 +29,16 @@ cmake --build build -j
 ./build/3DRenderer
 ```
 
-**Windows (PowerShell + vcpkg):**
+**Windows (PowerShell):**
 ```powershell
 git clone https://github.com/Kolio642/3D-Renderer.git
 cd 3D-Renderer
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=<path-to-vcpkg>\scripts\buildsystems\vcpkg.cmake
-cmake --build build --config Release
+cmake -B build
+cmake --build build --config Release -j
 .\build\Release\3DRenderer.exe
 ```
 
-Run the executable from the `3D-Renderer` repository root so `resources/` and `shaders/` resolve cleanly.
+You can run `3DRenderer.exe` from PowerShell or double-click `build\Release\3DRenderer.exe` directly (keep `shaders/` and `resources/` alongside it if moved elsewhere, and always pass `--config Release` on Windows).
 
 ---
 

@@ -20,6 +20,44 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlgpu3.h>
 
+namespace
+{
+// Locate the folder holding both resources/ and shaders/ so double-clicking build/Release/3DRenderer.exe works
+void EnsureAssetWorkingDirectory()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists("resources", ec) && fs::exists("shaders", ec))
+        return;
+
+    const char *basePath = SDL_GetBasePath();
+    if (!basePath)
+        return;
+
+    fs::path dir = fs::path(basePath).lexically_normal();
+    if (dir.filename().empty())
+        dir = dir.parent_path();
+
+    for (int depth = 0; depth < 4 && !dir.empty(); depth++)
+    {
+        if (fs::exists(dir / "resources", ec) && fs::exists(dir / "shaders", ec))
+        {
+            fs::current_path(dir, ec);
+            if (!ec)
+                return;
+        }
+        dir = dir.parent_path();
+    }
+}
+
+bool FailInit(SDL_Window *window, const std::string &msg)
+{
+    std::cerr << msg << '\n';
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "3DRenderer Initialization Error", msg.c_str(), window);
+    return false;
+}
+} // namespace
+
 RenderApp::~RenderApp()
 {
     Cleanup();
@@ -426,14 +464,20 @@ bool RenderApp::Initialize()
     if (!ctx.Initialize("3D Renderer", app::WIDTH, app::HEIGHT))
         return false;
 
+    EnsureAssetWorkingDirectory();
+
     mainLight.lightDirection = glm::vec4(0.3f, -1.0f, -0.5f, 0.0f);
     mainLight.lightParams = glm::vec4(0.20f, 0.0f, 0.0f, 0.0f);
 
     DiscoverScenes();
     if (availableScenes.empty())
     {
-        std::cerr << "No .obj scenes found in resources/\n";
-        return false;
+        std::error_code ec;
+        std::string cwd = std::filesystem::current_path(ec).string();
+        return FailInit(
+            ctx.GetWindow(),
+            "No .obj scenes found in 'resources/'.\nCurrent working directory: " + cwd +
+                "\nRun from the repository root or copy 'resources/' and 'shaders/' next to the executable.");
     }
 
     int startIndex = 0;
@@ -452,13 +496,13 @@ bool RenderApp::Initialize()
     }
 
     if (!LoadScene(startIndex))
-        return false;
+        return FailInit(ctx.GetWindow(), "Failed to load startup scene from resources/.");
     if (!CreatePipeline())
-        return false;
+        return FailInit(ctx.GetWindow(), "Failed to create rasterization shader/graphics pipeline (check shaders/ and Vulkan driver).");
     if (!CreateRayTracePipeline())
-        return false;
+        return FailInit(ctx.GetWindow(), "Failed to create ray tracing shader/compute pipeline (check shaders/ and Vulkan driver).");
     if (!InitImGui())
-        return false;
+        return FailInit(ctx.GetWindow(), "Failed to initialize Dear ImGui SDL_GPU backend.");
 
     return true;
 }

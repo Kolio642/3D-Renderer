@@ -5,14 +5,42 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(SDL3 REQUIRED CONFIG)
-find_package(glm REQUIRED)
+include(FetchContent)
+
+# Prefer system-installed SDL3 & GLM (e.g., Homebrew / distro packages); otherwise fetch lightweight archives (~20 MB total)
+find_package(SDL3 QUIET CONFIG)
+if(NOT TARGET SDL3::SDL3)
+    message(STATUS "System SDL3 not found; fetching SDL3 3.4.22 via FetchContent...")
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        SDL3
+        URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
+endif()
+
+find_package(glm QUIET)
+if(NOT TARGET glm::glm)
+    message(STATUS "System GLM not found; fetching GLM 1.0.3 via FetchContent...")
+    set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        glm
+        URL https://github.com/g-truc/glm/archive/refs/tags/1.0.3.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(glm)
+endif()
 
 # ── ImGui sources ──────────────────────────────────────────────
 if(EXISTS "${CMAKE_SOURCE_DIR}/vendor/imgui/imgui.cpp")
     set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/vendor/imgui")
 else()
-    include(FetchContent)
     FetchContent_Declare(
         imgui
         URL https://github.com/ocornut/imgui/archive/667c01946451f71f7852aeda8acbdf41d1b9f36a.tar.gz

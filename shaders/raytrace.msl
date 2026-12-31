@@ -7,10 +7,12 @@ struct GPURTTriangle {
   float4 v0;
   float4 v1;
   float4 v2;
+};
+
+struct GPURTTriangleAttribs {
   float4 n0;
   float4 n1;
   float4 n2;
-  float4 faceNormal;
   int materialIndex;
   int _pad0;
   int _pad1;
@@ -164,7 +166,7 @@ bool IntersectTriangle(Ray ray, device const GPURTTriangle &tri, float tMax,
   return false;
 }
 
-HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
+HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests,
                       device const GPUBVHNode *bvhNodes,
                       device const GPURTTriangle *triangles,
                       thread uint &aabbTests) {
@@ -177,13 +179,14 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
   closest.hit = false;
 
   float tRoot = 0.0f;
-  aabbTests++;
+  if (countTests)
+    aabbTests++;
   if (!IntersectAABB(ray, bvhNodes[0].boundsMin.xyz, bvhNodes[0].boundsMax.xyz,
                      closest.t, tRoot))
     return closest;
 
-  int stack[64];
-  float stackT[64];
+  int stack[48];
+  float stackT[48];
   int stackPtr = 0;
 
   stack[stackPtr] = 0;
@@ -220,13 +223,15 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
       float tRight = 0.0f;
       bool hitLeft = false;
       if (left > 0) {
-        aabbTests++;
+        if (countTests)
+          aabbTests++;
         hitLeft = IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
                                 bvhNodes[left].boundsMax.xyz, closest.t, tLeft);
       }
       bool hitRight = false;
       if (right > 0) {
-        aabbTests++;
+        if (countTests)
+          aabbTests++;
         hitRight = IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
                                  bvhNodes[right].boundsMax.xyz, closest.t, tRight);
       }
@@ -237,23 +242,23 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit,
         float tNear = (tLeft < tRight) ? tLeft : tRight;
         int farChild = (tLeft < tRight) ? right : left;
         float tFar = (tLeft < tRight) ? tRight : tLeft;
-        if (stackPtr <= 62) {
+        if (stackPtr <= 46) {
           stack[stackPtr] = farChild;
           stackT[stackPtr] = tFar;
           stackPtr++;
           stack[stackPtr] = nearChild;
           stackT[stackPtr] = tNear;
           stackPtr++;
-        } else if (stackPtr < 64) {
+        } else if (stackPtr < 48) {
           stack[stackPtr] = nearChild;
           stackT[stackPtr] = tNear;
           stackPtr++;
         }
-      } else if (hitLeft && stackPtr < 64) {
+      } else if (hitLeft && stackPtr < 48) {
         stack[stackPtr] = left;
         stackT[stackPtr] = tLeft;
         stackPtr++;
-      } else if (hitRight && stackPtr < 64) {
+      } else if (hitRight && stackPtr < 48) {
         stack[stackPtr] = right;
         stackT[stackPtr] = tRight;
         stackPtr++;
@@ -293,7 +298,7 @@ float3 ShadeDiffuse(float3 hitPoint, float3 geomNormal, float3 normal,
     Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
     uint shadowTests = 0u;
     HitRecord shadowHit = TraverseBVH(shadowRay, max(shadowDist - 1e-4f, 0.0f),
-                                      true, bvhNodes, triangles, shadowTests);
+                                      true, false, bvhNodes, triangles, shadowTests);
     if (shadowHit.hit)
       continue;
 
@@ -350,8 +355,9 @@ bool RayHitsAABBEdges(Ray ray, float3 bMin, float3 bMax, float maxT) {
 
 bool TraceBVHBounds(Ray ray, float maxT, uint maxDepth,
                     device const GPUBVHNode *bvhNodes) {
-  int stackNode[64];
-  uint stackDepth[64];
+  // bvhDebugDepth is capped at 12 in UI, so DFS depth needs at most 13 stack slots
+  int stackNode[16];
+  uint stackDepth[16];
   int stackPtr = 0;
 
   float tRoot = 0.0f;
@@ -378,14 +384,14 @@ bool TraceBVHBounds(Ray ray, float maxT, uint maxDepth,
     int left = node.leftChild;
     int right = node.rightChild;
     float tDummy = 0.0f;
-    if (left > 0 && stackPtr < 64 &&
+    if (left > 0 && stackPtr < 16 &&
         IntersectAABB(ray, bvhNodes[left].boundsMin.xyz,
                       bvhNodes[left].boundsMax.xyz, maxT + 1e-3f, tDummy)) {
       stackNode[stackPtr] = left;
       stackDepth[stackPtr] = depth + 1u;
       stackPtr++;
     }
-    if (right > 0 && stackPtr < 64 &&
+    if (right > 0 && stackPtr < 16 &&
         IntersectAABB(ray, bvhNodes[right].boundsMin.xyz,
                       bvhNodes[right].boundsMax.xyz, maxT + 1e-3f, tDummy)) {
       stackNode[stackPtr] = right;
@@ -405,11 +411,12 @@ float SchlickFresnel(float cosine, float eta) {
 
 float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
                   device const GPURTTriangle *triangles,
+                  device const GPURTTriangleAttribs *triAttribs,
                   device const GPUMaterial *materials,
                   device const GPUPointLight *lights,
-                  device const GPUBVHNode *bvhNodes) {
-  Ray primaryRay = ray;
-  float primaryHitT = 1e30f;
+                  device const GPUBVHNode *bvhNodes,
+                  thread float &primaryHitT) {
+  primaryHitT = 1e30f;
 
   float3 accumColor = float3(0.0f);
   float3 throughput = float3(1.0f);
@@ -417,7 +424,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
 
   for (uint bounce = 0; bounce <= uniforms.maxBounces; bounce++) {
     uint aabbTests = 0u;
-    HitRecord hit = TraverseBVH(ray, 1e30f, false, bvhNodes, triangles, aabbTests);
+    bool countTests = (bounce == 0 && uniforms.debugMode == 4u);
+    HitRecord hit = TraverseBVH(ray, 1e30f, false, countTests, bvhNodes, triangles, aabbTests);
 
     if (bounce == 0) {
       primaryHitT = hit.hit ? hit.t : 1e30f;
@@ -438,7 +446,13 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     }
 
     device const GPURTTriangle &tri = triangles[hit.triIndex];
-    device const GPUMaterial &mat = materials[tri.materialIndex];
+    device const GPURTTriangleAttribs &attr = triAttribs[hit.triIndex];
+    device const GPUMaterial &mat = materials[attr.materialIndex];
+
+    // Compute geometric normal once on the winning hit instead of storing it per triangle
+    float3 crossN = cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz);
+    float crossLen = length(crossN);
+    float3 rawGeomNormal = crossLen > 1e-8f ? (crossN / crossLen) : float3(0.0f, 1.0f, 0.0f);
 
     // Primary-hit Albedo / Normals debug visualizations (skip bouncing)
     if (bounce == 0 && uniforms.debugMode != 0u) {
@@ -455,9 +469,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
       }
 
       float w = 1.0f - hit.u - hit.v;
-      float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
-      float3 dbgNormal =
-          length(nRaw) > 1e-6f ? normalize(nRaw) : tri.faceNormal.xyz;
+      float3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
+      float3 dbgNormal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
 
       accumColor = dbgNormal * 0.5f + 0.5f;
       break;
@@ -466,12 +479,11 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     float3 hitPoint = ray.origin + ray.dir * hit.t;
 
     // Keep outward orientation before flipping so we know entry vs exit
-    float3 rawGeomNormal = normalize(tri.faceNormal.xyz);
     bool frontFace = dot(ray.dir, rawGeomNormal) < 0.0f;
     float3 geomNormal = frontFace ? rawGeomNormal : -rawGeomNormal;
 
     float w = 1.0f - hit.u - hit.v;
-    float3 nRaw = w * tri.n0.xyz + hit.u * tri.n1.xyz + hit.v * tri.n2.xyz;
+    float3 nRaw = w * attr.n0.xyz + hit.u * attr.n1.xyz + hit.v * attr.n2.xyz;
     float3 normal = length(nRaw) > 1e-6f ? normalize(nRaw) : rawGeomNormal;
     if (dot(normal, ray.dir) > 0.0f)
       normal = -normal;
@@ -563,9 +575,18 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     if (specEnergy <= 1e-4f)
       break;
 
+    // Multiply deterministically on early bounces (avoiding 5x grain spikes while moving);
+    // apply Russian Roulette only at bounce >= 2, and cut off paths below 1% energy.
     throughput *= ks;
-    if (max(throughput.r, max(throughput.g, throughput.b)) < 1e-4f)
+    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01f)
       break;
+
+    if (bounce >= 2u) {
+      float continueProb = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05f, 0.95f);
+      if (NextFloat(rngState) >= continueProb)
+        break;
+      throughput /= continueProb;
+    }
 
     float3 perfectDir = reflect(ray.dir, normal);
     if (dot(perfectDir, geomNormal) <= 0.0f)
@@ -582,11 +603,6 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     ray = MakeRay(hitPoint + geomNormal * uniforms.shadowBias, reflectDir);
   }
 
-  if (uniforms.showBVHBounds != 0u &&
-      TraceBVHBounds(primaryRay, primaryHitT, uniforms.bvhDebugDepth, bvhNodes)) {
-    accumColor = mix(accumColor, float3(0.1f, 0.95f, 0.25f), 0.85f);
-  }
-
   return accumColor;
 }
 
@@ -596,6 +612,7 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
               device const GPUMaterial *materials [[buffer(2)]],
               device const GPUPointLight *lights [[buffer(3)]],
               device const GPUBVHNode *bvhNodes [[buffer(4)]],
+              device const GPURTTriangleAttribs *triAttribs [[buffer(5)]],
               texture2d<float, access::read> PrevAccum [[texture(0)]],
               texture2d<float, access::write> nextAccum [[texture(1)]],
               texture2d<float, access::write> outTexture [[texture(2)]],
@@ -622,7 +639,14 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
                             uniforms.cameraForward.xyz);
 
   Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
-  float3 outColor = TraceScene(ray, rngState, uniforms, triangles, materials, lights, bvhNodes);
+  float primaryHitT = 1e30f;
+  float3 outColor = TraceScene(ray, rngState, uniforms, triangles, triAttribs,
+                               materials, lights, bvhNodes, primaryHitT);
+
+  if (uniforms.showBVHBounds != 0u &&
+      TraceBVHBounds(ray, primaryHitT, uniforms.bvhDebugDepth, bvhNodes)) {
+    outColor = mix(outColor, float3(0.1f, 0.95f, 0.25f), 0.85f);
+  }
 
   // Sample 1 resets accumulation implicitly by skipping PrevAccum.read() (avoids clearing textures on CPU)
   float4 prevSum =

@@ -98,20 +98,22 @@ namespace app
     // GPU-data structs: Metal float3 is 16-byte aligned (same size as float4),
     // so vec3 fields are stored as vec4 with scalars packed into .w/.a to match MSL byte-for-byte.
 
-    struct GPURTTriangle    // 16-byte aligned
+    struct GPURTTriangle    // Hot intersection data: 48 bytes (16-byte aligned)
     {
-        glm::vec4 v0;           // xyz - vertex position, w - padding
-        glm::vec4 v1;   
+        glm::vec4 v0;
+        glm::vec4 v1;
         glm::vec4 v2;
-        glm::vec4 n0;           // xyz - vertex normals, w - padding
+    };
+
+    struct GPURTTriangleAttribs // Cold shading data: 64 bytes (read once per winning hit)
+    {
+        glm::vec4 n0;           // xyz - vertex normal, w - unused
         glm::vec4 n1;
         glm::vec4 n2;
-        glm::vec4 faceNormal;   // xyz - geometric normal, w - padding
-        int32_t materialIndex;  // Index to GPUMaterial buffer 
+        int32_t materialIndex;  // Index to GPUMaterial buffer
         int32_t _pad0;
-        int32_t _pad1;          // Total = 128 bytes
+        int32_t _pad1;
         int32_t _pad2;
-
     };
 
     struct GPUMaterial  // 16-byte aligned
@@ -169,6 +171,7 @@ namespace app
     };
 
     static_assert(sizeof(GPURTTriangle) % 16 == 0, "GPURTTriangle must match raytrace.msl");
+    static_assert(sizeof(GPURTTriangleAttribs) % 16 == 0, "GPURTTriangleAttribs must match raytrace.msl");
     static_assert(sizeof(GPUMaterial) % 16 == 0, "GPUMaterial must match raytrace.msl");
     static_assert(sizeof(GPUPointLight) % 16 == 0, "GPUPointLight must match raytrace.msl");
     static_assert(sizeof(GPUBVHNode) % 16 == 0, "GPUBVHNode must match raytrace.msl");

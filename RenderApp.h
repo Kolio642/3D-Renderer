@@ -99,10 +99,11 @@ private:
     bool rtBuffersUploaded = false;
 
     // Ray tracing GPU buffers
-    SDL_GPUBuffer* rtTriangleBuffer = nullptr;
-    SDL_GPUBuffer* rtMaterialBuffer = nullptr;
-    SDL_GPUBuffer* rtLightBuffer    = nullptr;
-    SDL_GPUBuffer* rtBVHBuffer      = nullptr;
+    SDL_GPUBuffer* rtTriangleBuffer   = nullptr;
+    SDL_GPUBuffer* rtTriAttribsBuffer = nullptr;
+    SDL_GPUBuffer* rtMaterialBuffer   = nullptr;
+    SDL_GPUBuffer* rtLightBuffer      = nullptr;
+    SDL_GPUBuffer* rtBVHBuffer        = nullptr;
     uint32_t       rtLightCount     = 0;
 
       // Ray tracing pipeline, blit, and output texture (under private:)

@@ -7,6 +7,15 @@
 
 #include <glm/glm.hpp>
 
+namespace 
+{
+    inline float HalfSurfaceArea(const glm::vec3 &bMin, const glm::vec3 &bMax)
+    {
+        glm::vec3 d = glm::max(bMax - bMin, glm::vec3(0.0f));
+        return d.x * d.y + d.y * d.z + d.z * d.x;
+    }
+}
+
 void BVH::Clear()
 {
     nodeCount.store(0, std::memory_order_relaxed);
@@ -83,18 +92,21 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
     // Compute tight AABB enclosing all triangles in [start, start + count)
     glm::vec3 bMin(std::numeric_limits<float>::max());
     glm::vec3 bMax(std::numeric_limits<float>::lowest());
+    glm::vec3 cMin(std::numeric_limits<float>::max());
+    glm::vec3 cMax(std::numeric_limits<float>::lowest());
     for (uint32_t i = 0; i < count; i++)
     {
         const uint32_t triIdx = sortedIndices[start + i];
         bMin = glm::min(bMin, ctx.triMin[triIdx]);
         bMax = glm::max(bMax, ctx.triMax[triIdx]);
+        cMin = glm::min(cMin, ctx.triCentroid[triIdx]);
+        cMax = glm::max(cMax, ctx.triCentroid[triIdx]);
     }
 
     nodes[nodeIdx].boundsMin = glm::vec4(bMin, 0.0f);
     nodes[nodeIdx].boundsMax = glm::vec4(bMax, 0.0f);
 
-    // Leaf node base case
-    if (count <= MAX_LEAF_SIZE)
+    auto makeLeaf = [&]() -> int32_t
     {
         nodes[nodeIdx].leftChild = -1;
         nodes[nodeIdx].rightChild = -1;
@@ -103,34 +115,128 @@ int32_t BVH::BuildRecursive(BuildContext &ctx, uint32_t start, uint32_t count)
 
         ctx.placedTriangles += count;
         const size_t total = ctx.tris.size();
-        if (ctx.placedTriangles - ctx.lastReportedTriangles >= 256 || ctx.placedTriangles == total)
+        if(ctx.placedTriangles - ctx.lastReportedTriangles >= 256 || ctx.placedTriangles == total)
         {
             ctx.lastReportedTriangles = ctx.placedTriangles;
             ctx.progress.store(static_cast<float>(ctx.placedTriangles) / static_cast<float>(total), std::memory_order_relaxed);
         }
-
+        
         return nodeIdx;
+    };
+
+    // Leaf node base case
+    if (count <= MAX_LEAF_SIZE)
+    {
+        return makeLeaf();
     }
 
-    // Split along the longest axis of this node's bounding box
-    const glm::vec3 extent = bMax - bMin;
-    int axis = 0;
-    if (extent.y > extent.x)
-        axis = 1;
-    if (extent.z > extent[axis])
-        axis = 2;
+    // Evaluate 12-bin Surface Area Heuristic across all 3 axes
+    constexpr int NUM_BINS = 12;
+    struct Bin
+    {
+        glm::vec3 bMin{std::numeric_limits<float>::max()};
+        glm::vec3 bMax{std::numeric_limits<float>::lowest()};
+        uint32_t count = 0;
+    };
 
-    const uint32_t mid = start + count / 2;
+    int bestAxis = -1;
+    int bestSplitBin = -1;
+    float bestCost = std::numeric_limits<float>::max();
+    float bestCMin = 0.0f;
+    float bestScale = 0.0f;
 
-    // Partition around the median centroid in O(N) instead of sorting the full range
-    std::nth_element(
-        sortedIndices.begin() + start,
-        sortedIndices.begin() + mid,
-        sortedIndices.begin() + start + count,
-        [&](uint32_t a, uint32_t b)
+    for(int axis = 0; axis < 3; axis++)
+    {
+        float axisExtent = cMax[axis] - cMin[axis];
+        if(axisExtent <= 1e-6f)
+            continue;
+
+        Bin bins[NUM_BINS];
+        float scale = static_cast<float>(NUM_BINS) / axisExtent;
+
+        for(uint32_t i = 0; i < count; i++)
         {
-            return ctx.triCentroid[a][axis] < ctx.triCentroid[b][axis];
-        });
+            const uint32_t triIdx = sortedIndices[start + i];
+            int binIdx = static_cast<int>((ctx.triCentroid[triIdx][axis] - cMin[axis]) * scale);
+            binIdx = std::clamp(binIdx, 0, NUM_BINS - 1);
+            bins[binIdx].bMin = glm::min(bins[binIdx].bMin, ctx.triMin[triIdx]);
+            bins[binIdx].bMax = glm::max(bins[binIdx].bMax, ctx.triMax[triIdx]);
+            bins[binIdx].count++;
+        }
+
+        // Prefix sweep: left bounds & area for splitting after bin k
+        float leftArea[NUM_BINS - 1]{};
+        uint32_t leftCount[NUM_BINS - 1]{};
+        glm::vec3 runMin(std::numeric_limits<float>::max());
+        glm::vec3 runMax(std::numeric_limits<float>::lowest());
+        uint32_t runCount = 0;
+        for(int k = 0; k < NUM_BINS - 1; k++)
+        {
+            if(bins[k].count > 0)
+            {
+                runMin = glm::min(runMin, bins[k].bMin);
+                runMax = glm::max(runMax, bins[k].bMax);
+                runCount += bins[k].count;
+            }
+            leftCount[k] = runCount;
+            leftArea[k] = (runCount > 0) ? HalfSurfaceArea(runMin, runMax) : 0.0f;
+        }
+
+        // Suffix sweep: combine with right bounds & pick lowest SAH cost
+        runMin = glm::vec3(std::numeric_limits<float>::max());
+        runMax = glm::vec3(std::numeric_limits<float>::lowest());
+        runCount = 0;
+        for(int k = NUM_BINS - 2; k >= 0; k--)
+        {
+            const int rIdx = k + 1;
+            if(bins[rIdx].count > 0)
+            {
+                runMin = glm::min(runMin, bins[rIdx].bMin);
+                runMax = glm::max(runMax, bins[rIdx].bMax);
+                runCount += bins[rIdx].count;
+            }
+            if(leftCount[k] == 0 || runCount == 0)
+                continue;
+
+            float cost = leftArea[k] * static_cast<float>(leftCount[k]) + HalfSurfaceArea(runMin, runMax) * static_cast<float>(runCount);
+            if(cost < bestCost)
+            {
+                bestCost = cost;
+                bestAxis = axis;
+                bestSplitBin = k;
+                bestCMin = cMin[axis];
+                bestScale = scale;
+            }
+        }
+    }
+
+    // Stop early on small leaves when splitting costs more than testing triangles directly
+    float parentArea = HalfSurfaceArea(bMin, bMax);
+    float leafCost = parentArea * static_cast<float>(count);
+    float splitCost = 0.5f * parentArea + bestCost;
+    if (bestAxis != -1 && count <= 8 && splitCost >= leafCost)
+        return makeLeaf();
+
+    uint32_t mid = start + count / 2;
+    if (bestAxis != -1)
+    {
+        auto midIter = std::partition(
+            sortedIndices.begin() + start,
+            sortedIndices.begin() + start + count,
+            [&](uint32_t triIdx)
+            {
+                int binIdx = static_cast<int>((ctx.triCentroid[triIdx][bestAxis] - bestCMin) * bestScale);
+                binIdx = std::clamp(binIdx, 0, NUM_BINS - 1);
+                return binIdx <= bestSplitBin;
+            });
+        mid = static_cast<uint32_t>(std::distance(sortedIndices.begin(), midIter));
+        if (mid == start || mid == start + count)
+            mid = start + count / 2;
+    }
+    else if (count <= 16)
+    {
+        return makeLeaf();
+    }
 
     const uint32_t leftCount = mid - start;
     const uint32_t rightCount = count - leftCount;

@@ -137,12 +137,14 @@ void RenderApp::UploadRTResources()
     const auto &cpuTris = scene.GetTriangles();
     const auto &cpuMats = scene.GetMaterials();
 
-    // Pack Triangles in BVH
+    // Split hot intersection positions (48 B) from cold shading attributes (64 B) in BVH order
     std::vector<app::GPURTTriangle> gpuTris;
+    std::vector<app::GPURTTriangleAttribs> gpuAttribs;
     const auto &sortedIndices = bvh.GetSortedIndices();
     const auto &bvhNodes = bvh.GetNodes();
 
     gpuTris.reserve(std::max<size_t>(sortedIndices.size(), 1));
+    gpuAttribs.reserve(std::max<size_t>(sortedIndices.size(), 1));
     const int maxMatIndex = std::max(0, static_cast<int>(cpuMats.size()) - 1);
     for (uint32_t triIdx : sortedIndices)
     {
@@ -151,19 +153,23 @@ void RenderApp::UploadRTResources()
         gt.v0 = glm::vec4(tri.v0, 0.0f);
         gt.v1 = glm::vec4(tri.v1, 0.0f);
         gt.v2 = glm::vec4(tri.v2, 0.0f);
-        gt.n0 = glm::vec4(tri.n0, 0.0f);
-        gt.n1 = glm::vec4(tri.n1, 0.0f);
-        gt.n2 = glm::vec4(tri.n2, 0.0f);
-        gt.faceNormal = glm::vec4(tri.faceNormal, 0.0f);
-        gt.materialIndex = (tri.materialIndex >= 0 && tri.materialIndex <= maxMatIndex)
+        gpuTris.push_back(gt);
+
+        app::GPURTTriangleAttribs ga{};
+        ga.n0 = glm::vec4(tri.n0, 0.0f);
+        ga.n1 = glm::vec4(tri.n1, 0.0f);
+        ga.n2 = glm::vec4(tri.n2, 0.0f);
+        ga.materialIndex = (tri.materialIndex >= 0 && tri.materialIndex <= maxMatIndex)
                                ? tri.materialIndex
                                : 0;
-
-        gpuTris.push_back(gt);
+        gpuAttribs.push_back(ga);
     }
 
     if (gpuTris.empty())
+    {
         gpuTris.push_back(app::GPURTTriangle{});
+        gpuAttribs.push_back(app::GPURTTriangleAttribs{});
+    }
 
     std::vector<app::GPUBVHNode> uploadNodes = bvhNodes;
     if (uploadNodes.empty())
@@ -171,11 +177,12 @@ void RenderApp::UploadRTResources()
 
     // Upload all storage buffers
     rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
+    rtTriAttribsBuffer = CreateStorageBuffer(gpuAttribs.data(), gpuAttribs.size() * sizeof(app::GPURTTriangleAttribs), "RT TriAttribs");
     UpdateRTMaterialBuffer();
     UpdateRTLightBuffer();
     rtBVHBuffer = CreateStorageBuffer(uploadNodes.data(), uploadNodes.size() * sizeof(app::GPUBVHNode), "RT BVH");
 
-    if (!rtTriangleBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer)
+    if (!rtTriangleBuffer || !rtTriAttribsBuffer || !rtMaterialBuffer || !rtLightBuffer || !rtBVHBuffer)
     {
         ReleaseRTResources();
         return;
@@ -184,7 +191,8 @@ void RenderApp::UploadRTResources()
     rtBuffersUploaded = true;
 
     std::cout << "[RT Upload] Tris: " << cpuTris.size()
-              << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B)"
+              << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B + "
+              << (gpuAttribs.size() * sizeof(app::GPURTTriangleAttribs)) << " B attribs)"
               << " | Mats: " << cpuMats.size()
               << " (" << (std::max<size_t>(cpuMats.size(), 1) * sizeof(app::GPUMaterial)) << " B)"
               << " | Lights: " << rtLightCount
@@ -201,6 +209,11 @@ void RenderApp::ReleaseRTResources()
         {
             SDL_ReleaseGPUBuffer(gpu, rtTriangleBuffer);
             rtTriangleBuffer = nullptr;
+        }
+        if (rtTriAttribsBuffer)
+        {
+            SDL_ReleaseGPUBuffer(gpu, rtTriAttribsBuffer);
+            rtTriAttribsBuffer = nullptr;
         }
         if (rtMaterialBuffer)
         {
@@ -236,7 +249,7 @@ bool RenderApp::CreateRayTracePipeline()
         "shaders/raytrace.msl",
         "raytrace_main",
         1,       // uniform buffers: RTUniforms at [[buffer(0)]]
-        4,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4]
+        5,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4], triAttribs[5]
         2,       // readwrite storage textures: nextAccum[1], outTexture[2]
         8, 8, 1, // threads
         0,       // samplers
@@ -1113,12 +1126,13 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
 
         SDL_BindGPUComputeStorageTextures(computePass, 0, &rtAccumTextures[readIdx], 1);
 
-        SDL_GPUBuffer *storageBuffers[4] = {
+        SDL_GPUBuffer *storageBuffers[5] = {
             rtTriangleBuffer,
             rtMaterialBuffer,
             rtLightBuffer,
-            rtBVHBuffer};
-        SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 4);
+            rtBVHBuffer,
+            rtTriAttribsBuffer};
+        SDL_BindGPUComputeStorageBuffers(computePass, 0, storageBuffers, 5);
 
         Uint32 groupsX = (width + 7) / 8;
         Uint32 groupsY = (height + 7) / 8;

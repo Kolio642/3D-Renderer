@@ -19,6 +19,7 @@ public:
     const std::vector <app::SubMesh>& GetSubMeshes() const;
     SDL_GPUTexture* GetTexture(int materialId) const;
     SDL_GPUTexture* GetFallBackTexture() const;
+    SDL_GPUTexture* GetRTTextureArray() const;
 
     const std::vector<app::RTTriangle>& GetTriangles() const;
     const std::vector<app::RTMaterial>& GetMaterials() const;
@@ -31,6 +32,7 @@ private:
     std::vector <app::SubMesh> subMeshes;
     std::vector <SDL_GPUTexture *> textures;
     SDL_GPUTexture* fallBackTexture = nullptr;
+    SDL_GPUTexture* rtTextureArray = nullptr;
 
     std::vector<app::RTTriangle> rtTriangles;
     std::vector<app::RTMaterial> rtMaterials;

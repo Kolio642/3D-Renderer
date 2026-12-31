@@ -13,17 +13,18 @@ struct GPURTTriangleAttribs {
   float4 n0;
   float4 n1;
   float4 n2;
+  float4 uv01;
+  float2 uv2;
   int materialIndex;
   int _pad0;
-  int _pad1;
-  int _pad2;
 };
 
 struct GPUMaterial {
   float4 albedo;         // rgb = Kd, a = roughness
-  float4 specular;       // rgb = Ks, a = transmittion
-  float4 emission;       // rgb = Ke, a = Index of Reflection
-  float4 transmittance;  // rgb = Tf, a = unused 
+  float4 specular;       // rgb = Ks, a = transmission
+  float4 emission;       // rgb = Ke, a = IOR
+  float4 transmittance;  // rgb = Tf, a = unused
+  int4 texInfo;          // x = textureLayer (-1 = none), y = alphaCutout (0/1)
 };
 
 struct GPUPointLight {
@@ -276,17 +277,91 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests,
   return closest;
 }
 
+float4 SampleMaterialTexture(device const GPURTTriangleAttribs &attr,
+                             device const GPUMaterial &mat,
+                             float u, float v,
+                             constant RTUniforms &uniforms,
+                             texture2d_array<float> sceneTextures,
+                             sampler texSampler) {
+  if (mat.texInfo.x < 0)
+    return float4(1.0f);
+
+  float w = 1.0f - u - v;
+  float2 uv = w * attr.uv01.xy + u * attr.uv01.zw + v * attr.uv2;
+  float4 texel = sceneTextures.sample(texSampler, uv, uint(mat.texInfo.x));
+  if (uniforms.skyParams.z > 0.5f)
+    texel.rgb = pow(max(texel.rgb, 0.0f), float3(2.2f));
+  return texel;
+}
+
+HitRecord TraceClosest(Ray ray, float maxT, bool countTests,
+                       device const GPUBVHNode *bvhNodes,
+                       device const GPURTTriangle *triangles,
+                       device const GPURTTriangleAttribs *triAttribs,
+                       device const GPUMaterial *materials,
+                       constant RTUniforms &uniforms,
+                       texture2d_array<float> sceneTextures,
+                       sampler texSampler,
+                       thread uint &aabbTests) {
+  aabbTests = 0u;
+  float traveled = 0.0f;
+  float remainingT = maxT;
+  Ray segRay = ray;
+
+  // March past up to 8 alpha-cutout hits (leaves/chains) while keeping total distance from ray.origin
+  for (int step = 0; step < 8; step++) {
+    uint stepTests = 0u;
+    HitRecord hit = TraverseBVH(segRay, remainingT, false, countTests && (step == 0),
+                                bvhNodes, triangles, stepTests);
+    if (step == 0)
+      aabbTests = stepTests;
+    if (!hit.hit)
+      return hit;
+
+    device const GPURTTriangleAttribs &attr = triAttribs[hit.triIndex];
+    device const GPUMaterial &mat = materials[attr.materialIndex];
+    if (mat.texInfo.y != 0 && mat.texInfo.x >= 0) {
+      float4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v, uniforms,
+                                           sceneTextures, texSampler);
+      if (texel.a < 0.5f) {
+        float stepT = hit.t + 1e-4f;
+        if (stepT >= remainingT) {
+          hit.hit = false;
+          return hit;
+        }
+        traveled += stepT;
+        remainingT -= stepT;
+        segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+        continue;
+      }
+    }
+
+    hit.t += traveled;
+    return hit;
+  }
+
+  HitRecord miss;
+  miss.t = maxT;
+  miss.u = 0.0f;
+  miss.v = 0.0f;
+  miss.triIndex = -1;
+  miss.hit = false;
+  return miss;
+}
+
 float3 ShadowVisibility(Ray ray, float maxDist,
                         constant RTUniforms &uniforms,
                         device const GPUBVHNode *bvhNodes,
                         device const GPURTTriangle *triangles,
                         device const GPURTTriangleAttribs *triAttribs,
-                        device const GPUMaterial *materials) {
+                        device const GPUMaterial *materials,
+                        texture2d_array<float> sceneTextures,
+                        sampler texSampler) {
   float3 visibility = float3(1.0f);
   float remainingT = maxDist;
   Ray segRay = ray;
 
-  // March past up to 8 transmissive layers (water/glass) instead of stopping on any hit
+  // March past up to 8 alpha-cutout or transmissive layers instead of stopping on any hit
   for (int step = 0; step < 8; step++) {
     if (remainingT <= 1e-5f)
       return visibility;
@@ -297,7 +372,21 @@ float3 ShadowVisibility(Ray ray, float maxDist,
     if (!hit.hit)
       return visibility;
 
-    device const GPUMaterial &mat = materials[triAttribs[hit.triIndex].materialIndex];
+    device const GPURTTriangleAttribs &attr = triAttribs[hit.triIndex];
+    device const GPUMaterial &mat = materials[attr.materialIndex];
+    if (mat.texInfo.y != 0 && mat.texInfo.x >= 0) {
+      float4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v, uniforms,
+                                           sceneTextures, texSampler);
+      if (texel.a < 0.5f) {
+        float stepT = hit.t + max(uniforms.shadowBias, 5e-4f);
+        if (stepT >= remainingT)
+          return visibility;
+        remainingT -= stepT;
+        segRay = MakeRay(segRay.origin + segRay.dir * stepT, segRay.dir);
+        continue;
+      }
+    }
+
     float trans = clamp(mat.specular.a, 0.0f, 1.0f);
     if (trans <= 1e-4f)
       return float3(0.0f); // Hit an opaque blocker
@@ -347,7 +436,9 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
                    device const GPURTTriangle *triangles,
                    device const GPURTTriangleAttribs *triAttribs,
                    device const GPUMaterial *materials,
-                   device const uint *emissiveIndices) {
+                   device const uint *emissiveIndices,
+                   texture2d_array<float> sceneTextures,
+                   sampler texSampler) {
   float3 color = (uniforms.diffuseGI == 0u) ? (kd * uniforms.ambientStrength) : float3(0.0f);
 
   // 1. Directional Sun light (shines through transparent stained glass / windows too)
@@ -358,7 +449,8 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
       float3 shadowOrigin = hitPoint + geomNormal * uniforms.shadowBias;
       Ray sunRay = MakeRay(shadowOrigin, sunL);
       float3 vis = ShadowVisibility(sunRay, 1e30f, uniforms, bvhNodes,
-                                    triangles, triAttribs, materials);
+                                    triangles, triAttribs, materials,
+                                    sceneTextures, texSampler);
       if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
         color += (kd / 3.14159265f) * uniforms.sunColorIntensity.rgb *
                  uniforms.sunColorIntensity.a * vis * NdotL;
@@ -380,7 +472,8 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
         if (shadowDist > 1e-5f) {
           Ray headRay = MakeRay(shadowOrigin, shadowToCam / shadowDist);
           float3 vis = ShadowVisibility(headRay, max(shadowDist - 1e-4f, 0.0f),
-                                        uniforms, bvhNodes, triangles, triAttribs, materials);
+                                        uniforms, bvhNodes, triangles, triAttribs,
+                                        materials, sceneTextures, texSampler);
           if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
             float atten = uniforms.headlampIntensity / max(camDist * camDist, 0.05f);
             color += kd * vis * NdotL * atten;
@@ -426,7 +519,8 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
           if (shadowDist > 1e-4f) {
             Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
             float3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-3f, 0.0f),
-                                          uniforms, bvhNodes, triangles, triAttribs, materials);
+                                          uniforms, bvhNodes, triangles, triAttribs,
+                                          materials, sceneTextures, texSampler);
             if (max(vis.r, max(vis.g, vis.b)) > 0.0f) {
               float pdfInv = float(uniforms.emissiveCount) * area;
               float geomTerm = (NdotL * cosLight) / max(distSq, 0.01f);
@@ -457,7 +551,8 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
 
       Ray shadowRay = MakeRay(shadowOrigin, shadowToLight / shadowDist);
       float3 vis = ShadowVisibility(shadowRay, max(shadowDist - 1e-4f, 0.0f),
-                                    uniforms, bvhNodes, triangles, triAttribs, materials);
+                                    uniforms, bvhNodes, triangles, triAttribs,
+                                    materials, sceneTextures, texSampler);
       if (max(vis.r, max(vis.g, vis.b)) <= 0.0f)
         continue;
 
@@ -576,6 +671,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
                   device const GPUPointLight *lights,
                   device const GPUBVHNode *bvhNodes,
                   device const uint *emissiveIndices,
+                  texture2d_array<float> sceneTextures,
+                  sampler texSampler,
                   thread float &primaryHitT) {
   primaryHitT = 1e30f;
 
@@ -586,7 +683,9 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
   for (uint bounce = 0; bounce <= uniforms.maxBounces; bounce++) {
     uint aabbTests = 0u;
     bool countTests = (bounce == 0 && uniforms.debugMode == 4u);
-    HitRecord hit = TraverseBVH(ray, 1e30f, false, countTests, bvhNodes, triangles, aabbTests);
+    HitRecord hit = TraceClosest(ray, 1e30f, countTests, bvhNodes, triangles,
+                                 triAttribs, materials, uniforms,
+                                 sceneTextures, texSampler, aabbTests);
 
     if (bounce == 0) {
       primaryHitT = hit.hit ? hit.t : 1e30f;
@@ -610,6 +709,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     device const GPURTTriangle &tri = triangles[hit.triIndex];
     device const GPURTTriangleAttribs &attr = triAttribs[hit.triIndex];
     device const GPUMaterial &mat = materials[attr.materialIndex];
+    float4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v, uniforms,
+                                         sceneTextures, texSampler);
 
     // Compute geometric normal once on the winning hit instead of storing it per triangle
     float3 crossN = cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz);
@@ -625,7 +726,7 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
         else if (mat.specular.a > 0.5f)
           accumColor = mat.transmittance.rgb;
         else
-          accumColor = max(mat.albedo.rgb, mat.specular.rgb);
+          accumColor = max(mat.albedo.rgb * texel.rgb, mat.specular.rgb);
 
         break;
       }
@@ -650,7 +751,7 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     if (dot(normal, ray.dir) > 0.0f)
       normal = -normal;
 
-    float3 kd = mat.albedo.rgb;
+    float3 kd = mat.albedo.rgb * texel.rgb;
     float3 ks = mat.specular.rgb;
     float3 ke = mat.emission.rgb;
     float3 tf = mat.transmittance.rgb;
@@ -739,7 +840,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
 
     accumColor += throughput * ShadeDirect(hitPoint, geomNormal, normal, kd, rngState,
                                            uniforms, lights, bvhNodes, triangles,
-                                           triAttribs, materials, emissiveIndices);
+                                           triAttribs, materials, emissiveIndices,
+                                           sceneTextures, texSampler);
 
     float diffEnergy = max(kd.r, max(kd.g, kd.b));
     float specEnergy = max(ks.r, max(ks.g, ks.b));
@@ -833,9 +935,11 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
               device const GPUBVHNode *bvhNodes [[buffer(4)]],
               device const GPURTTriangleAttribs *triAttribs [[buffer(5)]],
               device const uint *emissiveIndices [[buffer(6)]],
-              texture2d<float, access::read> PrevAccum [[texture(0)]],
-              texture2d<float, access::write> nextAccum [[texture(1)]],
-              texture2d<float, access::write> outTexture [[texture(2)]],
+              texture2d_array<float> sceneTextures [[texture(0)]],
+              sampler texSampler [[sampler(0)]],
+              texture2d<float, access::read> PrevAccum [[texture(1)]],
+              texture2d<float, access::write> nextAccum [[texture(2)]],
+              texture2d<float, access::write> outTexture [[texture(3)]],
               uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= uniforms.width || gid.y >= uniforms.height)
     return;
@@ -861,7 +965,8 @@ raytrace_main(constant RTUniforms &uniforms [[buffer(0)]],
   Ray ray = MakeRay(uniforms.cameraPos.xyz, rayDir);
   float primaryHitT = 1e30f;
   float3 outColor = TraceScene(ray, rngState, uniforms, triangles, triAttribs,
-                               materials, lights, bvhNodes, emissiveIndices, primaryHitT);
+                               materials, lights, bvhNodes, emissiveIndices,
+                               sceneTextures, texSampler, primaryHitT);
 
   if (uniforms.showBVHBounds != 0u &&
       TraceBVHBounds(ray, primaryHitT, uniforms.bvhDebugDepth, bvhNodes)) {

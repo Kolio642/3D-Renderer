@@ -14,5 +14,6 @@ public:
 private:
     static SDL_GPUTexture* LoadTexture(SDL_GPUDevice* gpu,
                                        const std::string& path);
+    static SDL_GPUTexture* Create2DFromRGBA(SDL_GPUDevice* gpu, const uint8_t* pixels, int width, int height);
 };
  

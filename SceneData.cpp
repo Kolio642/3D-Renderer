@@ -75,6 +75,62 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
     textures = std::move(mesh.textures);
     rtMaterials = std::move(mesh.materials);
 
+    // Upload 2D texture array for ray tracing compute shader (hardware REPEAT per slice)
+    if (mesh.textureWidth > 0 && mesh.textureHeight > 0 && mesh.textureLayers > 0 && !mesh.rtTexturePixels.empty())
+    {
+        SDL_GPUTextureCreateInfo arrInfo{};
+        arrInfo.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+        arrInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        arrInfo.width = mesh.textureWidth;
+        arrInfo.height = mesh.textureHeight;
+        arrInfo.layer_count_or_depth = mesh.textureLayers;
+        arrInfo.num_levels = 1;
+        arrInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        rtTextureArray = SDL_CreateGPUTexture(gpu, &arrInfo);
+
+        Uint32 totalBytes = static_cast<Uint32>(mesh.rtTexturePixels.size());
+        SDL_GPUTransferBufferCreateInfo arrTransferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, totalBytes, 0};
+        SDL_GPUTransferBuffer *arrTransfer = SDL_CreateGPUTransferBuffer(gpu, &arrTransferInfo);
+        void *arrMap = arrTransfer ? SDL_MapGPUTransferBuffer(gpu, arrTransfer, false) : nullptr;
+        SDL_GPUCommandBuffer *arrCmd = (rtTextureArray && arrMap) ? SDL_AcquireGPUCommandBuffer(gpu) : nullptr;
+
+        if (arrCmd)
+        {
+            std::memcpy(arrMap, mesh.rtTexturePixels.data(), totalBytes);
+            SDL_UnmapGPUTransferBuffer(gpu, arrTransfer);
+
+            SDL_GPUCopyPass *arrCopy = SDL_BeginGPUCopyPass(arrCmd);
+            Uint32 layerBytes = mesh.textureWidth * mesh.textureHeight * 4u;
+            for (Uint32 layer = 0; layer < mesh.textureLayers; layer++)
+            {
+                SDL_GPUTextureTransferInfo src{};
+                src.transfer_buffer = arrTransfer;
+                src.offset = layer * layerBytes;
+                src.pixels_per_row = mesh.textureWidth;
+                src.rows_per_layer = mesh.textureHeight;
+
+                SDL_GPUTextureRegion dst{};
+                dst.texture = rtTextureArray;
+                dst.layer = layer;
+                dst.w = mesh.textureWidth;
+                dst.h = mesh.textureHeight;
+                dst.d = 1;
+
+                SDL_UploadToGPUTexture(arrCopy, &src, &dst, false);
+            }
+            SDL_EndGPUCopyPass(arrCopy);
+            SDL_SubmitGPUCommandBuffer(arrCmd);
+        }
+        else if (arrMap)
+        {
+            SDL_UnmapGPUTransferBuffer(gpu, arrTransfer);
+        }
+        if (arrTransfer)
+            SDL_ReleaseGPUTransferBuffer(gpu, arrTransfer);
+    }
+    mesh.rtTexturePixels.clear();
+    mesh.rtTexturePixels.shrink_to_fit();
+
     rtTriangles.clear();
     rtTriangles.reserve(mesh.indices.size() / 3);
     for(const auto &sub : subMeshes)
@@ -92,6 +148,9 @@ void SceneData::UploadMesh(SDL_GPUDevice *gpu, app::LoadedMesh &&mesh)
             tri.n0 = v0.normal;
             tri.n1 = v1.normal;
             tri.n2 = v2.normal;
+            tri.uv0 = v0.uv;
+            tri.uv1 = v1.uv;
+            tri.uv2 = v2.uv;
 
             glm::vec3 crossN = glm::cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
             float len = glm::length(crossN);
@@ -182,6 +241,12 @@ void SceneData::Clear()
         fallBackTexture = nullptr;
     }
 
+    if(rtTextureArray)
+    {
+        SDL_ReleaseGPUTexture(gpu, rtTextureArray);
+        rtTextureArray = nullptr;
+    }
+
     if(vertexBuffer)
     {
         SDL_ReleaseGPUBuffer(gpu, vertexBuffer);
@@ -232,6 +297,11 @@ SDL_GPUTexture *SceneData::GetTexture(int materialId) const
 SDL_GPUTexture *SceneData::GetFallBackTexture() const
 {
     return fallBackTexture;
+}
+
+SDL_GPUTexture *SceneData::GetRTTextureArray() const
+{
+    return rtTextureArray ? rtTextureArray : fallBackTexture;
 }
 
 const std::vector<app::RTTriangle>& SceneData::GetTriangles() const

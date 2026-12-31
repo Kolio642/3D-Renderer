@@ -76,6 +76,8 @@ namespace app
         float roughness = 1.0f;
         float transmission = 0.0f;
         float ior = 1.5f;
+        int32_t textureLayer = -1; // -1 = untextured
+        bool alphaCutout = false;
     };
     
     struct RTTriangle
@@ -84,6 +86,7 @@ namespace app
         glm::vec3 v0, v1, v2;
         // Per-vertex normals
         glm::vec3 n0, n1, n2;
+        glm::vec2 uv0{0.0f}, uv1{0.0f}, uv2{0.0f};
         glm::vec3 faceNormal;
         int materialIndex;
     };
@@ -105,23 +108,24 @@ namespace app
         glm::vec4 v2;
     };
 
-    struct GPURTTriangleAttribs // Cold shading data: 64 bytes (read once per winning hit)
+    struct GPURTTriangleAttribs // Cold shading data: 80 bytes (16-byte aligned)
     {
-        glm::vec4 n0;           // xyz - vertex normal, w - unused
+        glm::vec4 n0;           // xyz - vertex normal
         glm::vec4 n1;
         glm::vec4 n2;
+        glm::vec4 uv01;         // xy = uv0, zw = uv1
+        glm::vec2 uv2;          // xy = uv2
         int32_t materialIndex;  // Index to GPUMaterial buffer
         int32_t _pad0;
-        int32_t _pad1;
-        int32_t _pad2;
     };
 
-    struct GPUMaterial  // 16-byte aligned
+    struct GPUMaterial  // 16-byte aligned (80 bytes)
     {
         glm::vec4 albedo;           // rgb - Kd, a - roughness
         glm::vec4 specular;         // rgb - Ks, a - transmission
         glm::vec4 emission;         // rgb - Ke, a - ior
         glm::vec4 transmittance;    // rgb - Tf, a - unused
+        glm::ivec4 texInfo;         // x = textureLayer (-1 = none), y = alphaCutout (0/1)
     };
     
     struct GPUPointLight
@@ -175,6 +179,10 @@ namespace app
         std::vector<SubMesh> subMeshes;
         std::vector<SDL_GPUTexture *> textures;
         std::vector<RTMaterial> materials;
+        std::vector<uint8_t> rtTexturePixels;
+        uint32_t textureWidth = 1;
+        uint32_t textureHeight = 1;
+        uint32_t textureLayers = 1;
     };
 
     static_assert(sizeof(GPURTTriangle) % 16 == 0, "GPURTTriangle must match raytrace.msl");

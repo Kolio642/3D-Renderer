@@ -113,6 +113,7 @@ void RenderApp::UpdateRTMaterialBuffer()
         gm.specular = glm::vec4(mat.specular, mat.transmission);
         gm.emission = glm::vec4(mat.emission, mat.ior);
         gm.transmittance = glm::vec4(mat.transmittance, 0.0f);
+        gm.texInfo = glm::ivec4(mat.textureLayer, mat.alphaCutout ? 1 : 0, 0, 0);
         gpuMats.push_back(gm);
     }
     
@@ -123,6 +124,7 @@ void RenderApp::UpdateRTMaterialBuffer()
         fallback.specular = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
         fallback.emission = glm::vec4(0.0f, 0.0f, 0.0f, 1.5f);
         fallback.transmittance = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+        fallback.texInfo = glm::ivec4(-1, 0, 0, 0);
         gpuMats.push_back(fallback);
     }
 
@@ -197,6 +199,8 @@ void RenderApp::UploadRTResources()
         ga.n0 = glm::vec4(tri.n0, 0.0f);
         ga.n1 = glm::vec4(tri.n1, 0.0f);
         ga.n2 = glm::vec4(tri.n2, 0.0f);
+        ga.uv01 = glm::vec4(tri.uv0, tri.uv1);
+        ga.uv2 = tri.uv2;
         ga.materialIndex = (tri.materialIndex >= 0 && tri.materialIndex <= maxMatIndex)
                                ? tri.materialIndex
                                : 0;
@@ -296,10 +300,10 @@ bool RenderApp::CreateRayTracePipeline()
         "raytrace_main",
         1,       // uniform buffers: RTUniforms at [[buffer(0)]]
         6,       // readonly storage buffers: tris[1], mats[2], lights[3], bvh[4], triAttribs[5], emissive[6]
-        2,       // readwrite storage textures: nextAccum[1], outTexture[2]
+        2,       // readwrite storage textures: nextAccum[2], outTexture[3]
         8, 8, 1, // threads
-        0,       // samplers
-        1,       // readonly storage textures: prevAccum[0]
+        1,       // samplers: sceneTextures[0] + texSampler[0]
+        1,       // readonly storage textures: PrevAccum[1]
         0        // readwrite storage buffers
     );
     if (!rtComputePipeline)
@@ -346,7 +350,17 @@ bool RenderApp::CreateRayTracePipeline()
 
     rtSampler = SDL_CreateGPUSampler(gpu, &samplerInfo);
 
-    return rtBlitPipeline != nullptr && rtSampler != nullptr;
+    SDL_GPUSamplerCreateInfo rtTexSamplerInfo{};
+    rtTexSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+    rtTexSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+    rtTexSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    rtTexSamplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    rtTexSamplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    rtTexSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+
+    rtTexSampler = SDL_CreateGPUSampler(gpu, &rtTexSamplerInfo);
+
+    return rtBlitPipeline != nullptr && rtSampler != nullptr && rtTexSampler != nullptr;
 }
 
 void RenderApp::ResetRTAccumulation()
@@ -978,7 +992,11 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
 
     bool toneMap = mainLight.lightParams.y > 0.5f;
     if (ImGui::Checkbox("Tone Map + Gamma", &toneMap))
+    {
         mainLight.lightParams.y = toneMap ? 1.0f : 0.0f;
+        if (currentMode == app::RAY_TRACING)
+            ResetRTAccumulation();
+    }
 
     ImGui::SeparatorText("Lighting");
     ImGui::PushID("Lighting");
@@ -1105,6 +1123,12 @@ void RenderApp::DrawImGui(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture *swapchai
                 if (ImGui::ColorEdit3("Emission (Ke)", &mat.emission.x,
                                       ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float))
                     rtMaterialsDirty = true;
+                if (mat.textureLayer >= 0)
+                {
+                    ImGui::TextDisabled("Texture Layer: %d", mat.textureLayer);
+                    if (ImGui::Checkbox("Alpha Cutout", &mat.alphaCutout))
+                        rtMaterialsDirty = true;
+                }
 
                 ImGui::TreePop();
             }
@@ -1306,7 +1330,11 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
                                    : glm::vec3(0.0f, 1.0f, 0.0f);
         uniforms.sunDir = glm::vec4(sunDirNorm, rtSunEnabled ? 1.0f : 0.0f);
         uniforms.sunColorIntensity = glm::vec4(rtSunColor, rtSunIntensity);
-        uniforms.skyParams = glm::vec4(rtSkyEnabled ? 1.0f : 0.0f, rtSkyIntensity, 0.0f, 0.0f);
+        uniforms.skyParams = glm::vec4(
+            rtSkyEnabled ? 1.0f : 0.0f,
+            rtSkyIntensity,
+            (mainLight.lightParams.y > 0.5f) ? 1.0f : 0.0f,
+            0.0f);
 
         // 1. Compute pass: ray generation + BVH traversal -> nextAccum + rtOutputTexture
         SDL_GPUStorageTextureReadWriteBinding rwTexBindings[2]{};
@@ -1325,6 +1353,9 @@ void RenderApp::RenderRayTraceFrame(SDL_GPUCommandBuffer *cmdBuf, SDL_GPUTexture
         SDL_PushGPUComputeUniformData(cmdBuf, 0, &uniforms, sizeof(uniforms));
 
         SDL_BindGPUComputeStorageTextures(computePass, 0, &rtAccumTextures[readIdx], 1);
+
+        SDL_GPUTextureSamplerBinding rtTexBinding{scene.GetRTTextureArray(), rtTexSampler};
+        SDL_BindGPUComputeSamplers(computePass, 0, &rtTexBinding, 1);
 
         SDL_GPUBuffer *storageBuffers[6] = {
             rtTriangleBuffer,
@@ -1491,6 +1522,11 @@ void RenderApp::Cleanup()
         {
             SDL_ReleaseGPUSampler(gpu, rtSampler);
             rtSampler = nullptr;
+        }
+        if (rtTexSampler)
+        {
+            SDL_ReleaseGPUSampler(gpu, rtTexSampler);
+            rtTexSampler = nullptr;
         }
         if (rtBlitPipeline)
         {

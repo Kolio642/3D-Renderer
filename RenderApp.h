@@ -117,6 +117,7 @@ private:
     SDL_GPUShader*           blitFragmentShader = nullptr;
     SDL_GPUGraphicsPipeline* rtBlitPipeline = nullptr;
     SDL_GPUSampler*          rtSampler = nullptr;
+    SDL_GPUSampler*          rtTexSampler = nullptr;
 
     SDL_GPUTexture* rtOutputTexture = nullptr;
     SDL_GPUTexture* rtAccumTextures[2] {nullptr, nullptr};

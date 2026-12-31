@@ -18,6 +18,36 @@
 
 namespace
 {
+std::vector<uint8_t> ResizeRGBA8(const uint8_t *src, int srcW, int srcH, int dstW, int dstH)
+{
+    std::vector<uint8_t> dst(static_cast<size_t>(dstW) * dstH * 4);
+    for (int y = 0; y < dstH; y++)
+    {
+        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(dstH) * srcH - 0.5f;
+        int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, srcH - 1);
+        int y1 = std::min(y0 + 1, srcH - 1);
+        float fy = std::clamp(v - static_cast<float>(y0), 0.0f, 1.0f);
+
+        for (int x = 0; x < dstW; x++)
+        {
+            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(dstW) * srcW - 0.5f;
+            int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, srcW - 1);
+            int x1 = std::min(x0 + 1, srcW - 1);
+            float fx = std::clamp(u - static_cast<float>(x0), 0.0f, 1.0f);
+
+            for (int c = 0; c < 4; c++)
+            {
+                float p00 = src[(y0 * srcW + x0) * 4 + c];
+                float p10 = src[(y0 * srcW + x1) * 4 + c];
+                float p01 = src[(y1 * srcW + x0) * 4 + c];
+                float p11 = src[(y1 * srcW + x1) * 4 + c];
+                float val = glm::mix(glm::mix(p00, p10, fx), glm::mix(p01, p11, fx), fy);
+                dst[(y * dstW + x) * 4 + c] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+            }
+        }
+    }
+    return dst;
+}
 struct VertexKey
 {
     tinyobj::index_t idx;
@@ -77,23 +107,84 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
         return result;
     }
 
+    struct StagedLayer
+    {
+        std::vector<uint8_t> pixels;
+        int width = 0;
+        int height = 0;
+    };
+
     result.textures.resize(materials.size(), nullptr);
     result.materials.reserve(materials.size());
+
+    std::vector<StagedLayer> stagedLayers;
+    std::unordered_map<std::string, int> layerCache;
+    int maxLayerDim = 0;
+
     for (size_t i = 0; i < materials.size(); i++)
     {
         const auto& m = materials[i];
-        if (!m.diffuse_texname.empty())
-        {
-            std::string texPath = mtlDir + m.diffuse_texname;
-            result.textures[i] = LoadTexture(gpu, texPath);
-            if (result.textures[i] != nullptr)
-            {
-                std::cout << "Loaded texture: " << texPath << '\n';
-            }
-        }
 
         app::RTMaterial rtMat{};
         rtMat.name = m.name.empty() ? ("Material_" + std::to_string(i)) : m.name;
+        rtMat.alphaCutout = !m.alpha_texname.empty();
+
+        if (!m.diffuse_texname.empty())
+        {
+            std::string texPath = mtlDir + m.diffuse_texname;
+            int w = 0, h = 0, ch = 0;
+            stbi_uc *raw = stbi_load(texPath.c_str(), &w, &h, &ch, STBI_rgb_alpha);
+            if (raw && w > 0 && h > 0)
+            {
+                std::vector<uint8_t> rgba(raw, raw + static_cast<size_t>(w) * h * 4);
+                stbi_image_free(raw);
+
+                // If a separate map_d file exists on disk, merge it into the alpha channel;
+                // otherwise keep map_Kd's embedded alpha (e.g. Sponza TGA cutouts).
+                if (!m.alpha_texname.empty())
+                {
+                    int aw = 0, ah = 0, ach = 0;
+                    stbi_uc *mask = stbi_load((mtlDir + m.alpha_texname).c_str(), &aw, &ah, &ach, 1);
+                    if (mask && aw > 0 && ah > 0)
+                    {
+                        for (int y = 0; y < h; y++)
+                        {
+                            int sy = (ah == h) ? y : std::clamp((y * ah) / h, 0, ah - 1);
+                            for (int x = 0; x < w; x++)
+                            {
+                                int sx = (aw == w) ? x : std::clamp((x * aw) / w, 0, aw - 1);
+                                rgba[(static_cast<size_t>(y) * w + x) * 4 + 3] = mask[static_cast<size_t>(sy) * aw + sx];
+                            }
+                        }
+                        stbi_image_free(mask);
+                    }
+                }
+
+                result.textures[i] = Create2DFromRGBA(gpu, rgba.data(), w, h);
+                if (result.textures[i] != nullptr)
+                    std::cout << "Loaded texture: " << texPath << '\n';
+
+                std::string cacheKey = m.diffuse_texname + "|" + m.alpha_texname;
+                auto it = layerCache.find(cacheKey);
+                if (it != layerCache.end())
+                {
+                    rtMat.textureLayer = it->second;
+                }
+                else
+                {
+                    int layerIdx = static_cast<int>(stagedLayers.size());
+                    layerCache[cacheKey] = layerIdx;
+                    maxLayerDim = std::max({maxLayerDim, w, h});
+                    stagedLayers.push_back({std::move(rgba), w, h});
+                    rtMat.textureLayer = layerIdx;
+                }
+            }
+            else
+            {
+                if (raw) stbi_image_free(raw);
+                std::cerr << "Failed to load texture " << texPath << '\n';
+            }
+        }
         
         glm::vec3 kd(m.diffuse[0], m.diffuse[1], m.diffuse[2]);
         // Some exporters emit Kd=0 alongside map_Kd; treat as white so texture multiply stays visible
@@ -128,6 +219,39 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
         rtMat.transmittance = (maxTf > 0.0f) ? tf : glm::vec3(1.0f);
 
         result.materials.push_back(rtMat);
+    }
+
+    if (stagedLayers.empty())
+    {
+        result.textureWidth = 1;
+        result.textureHeight = 1;
+        result.textureLayers = 1;
+        result.rtTexturePixels = {255, 255, 255, 255};
+    }
+    else
+    {
+        const int targetDim = std::clamp(maxLayerDim, 1, 1024);
+        const size_t layerBytes = static_cast<size_t>(targetDim) * targetDim * 4;
+        result.textureWidth = static_cast<uint32_t>(targetDim);
+        result.textureHeight = static_cast<uint32_t>(targetDim);
+        result.textureLayers = static_cast<uint32_t>(stagedLayers.size());
+        result.rtTexturePixels.reserve(layerBytes * stagedLayers.size());
+
+        for (const auto &layer : stagedLayers)
+        {
+            if (layer.width == targetDim && layer.height == targetDim)
+            {
+                result.rtTexturePixels.insert(result.rtTexturePixels.end(),
+                                              layer.pixels.begin(), layer.pixels.end());
+            }
+            else
+            {
+                std::vector<uint8_t> resized = ResizeRGBA8(
+                    layer.pixels.data(), layer.width, layer.height, targetDim, targetDim);
+                result.rtTexturePixels.insert(result.rtTexturePixels.end(),
+                                              resized.begin(), resized.end());
+            }
+        }
     }
 
     std::vector<app::Vertex> vertices;
@@ -312,27 +436,16 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
     return result;
 }
 
-SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
-                                       const std::string& path)
+SDL_GPUTexture* MeshLoader::Create2DFromRGBA(SDL_GPUDevice* gpu,
+                                             const uint8_t* pixels,
+                                             int width,
+                                             int height)
 {
-    int width, height, channels;
-    // Force 4 channels (RGBA)
-    stbi_uc *pixels = stbi_load(path.c_str(), &width, &height, &channels, STBI_rgb_alpha);
-    if (!pixels)
-    {
-        std::cerr << "Failed to load texture " << path << '\n';
+    if (!gpu || !pixels || width <= 0 || height <= 0)
         return nullptr;
-    }
-
-    if (!gpu || width <= 0 || height <= 0)
-    {
-        stbi_image_free(pixels);
-        return nullptr;
-    }
 
     Uint32 imageSize = static_cast<Uint32>(width) * static_cast<Uint32>(height) * 4u;
 
-    // Create the GPU Texture
     SDL_GPUTextureCreateInfo texInfo{};
     texInfo.type = SDL_GPU_TEXTURETYPE_2D;
     texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -340,10 +453,9 @@ SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
     texInfo.height = static_cast<Uint32>(height);
     texInfo.layer_count_or_depth = 1;
     texInfo.num_levels = 1;
-    texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER; // This tell SDL that we will sample the texture in a shader
+    texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
     SDL_GPUTexture *texture = SDL_CreateGPUTexture(gpu, &texInfo);
 
-    // Create Transfer Buffer and Copy Pixels
     SDL_GPUTransferBufferCreateInfo transferInfo{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, imageSize, 0};
     SDL_GPUTransferBuffer *transferBuffer = SDL_CreateGPUTransferBuffer(gpu, &transferInfo);
     void *mapped = transferBuffer ? SDL_MapGPUTransferBuffer(gpu, transferBuffer, false) : nullptr;
@@ -353,15 +465,12 @@ SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
         if (mapped) SDL_UnmapGPUTransferBuffer(gpu, transferBuffer);
         if (transferBuffer) SDL_ReleaseGPUTransferBuffer(gpu, transferBuffer);
         if (texture) SDL_ReleaseGPUTexture(gpu, texture);
-        stbi_image_free(pixels);
         return nullptr;
     }
 
     std::memcpy(mapped, pixels, imageSize);
     SDL_UnmapGPUTransferBuffer(gpu, transferBuffer);
-    stbi_image_free(pixels);
 
-    // Upload to GPU texture using a copy pass
     SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(cmd);
 
     SDL_GPUTextureTransferInfo source{};
@@ -380,5 +489,21 @@ SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
     SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(gpu, transferBuffer);
 
+    return texture;
+}
+
+SDL_GPUTexture* MeshLoader::LoadTexture(SDL_GPUDevice* gpu,
+                                       const std::string& path)
+{
+    int width, height, channels;
+    stbi_uc *pixels = stbi_load(path.c_str(), &width, &height, &channels, STBI_rgb_alpha);
+    if (!pixels)
+    {
+        std::cerr << "Failed to load texture " << path << '\n';
+        return nullptr;
+    }
+
+    SDL_GPUTexture *texture = Create2DFromRGBA(gpu, pixels, width, height);
+    stbi_image_free(pixels);
     return texture;
 }

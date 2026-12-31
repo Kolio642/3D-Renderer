@@ -4,6 +4,18 @@ An interactive 3D rasterizer and progressive GPU path tracer for **macOS (Metal)
 
 ---
 
+## Screenshots
+
+![Sponza Atrium — Path-traced textures, alpha cutouts, and normal maps](docs/screenshots/sponza.jpg)
+
+| **Conference Room** *(Windows / Vulkan, Diffuse GI & Glossy Reflections)* | **Šibenik Cathedral** *(Bump-to-Normal Maps & Stained Glass)* |
+| :---: | :---: |
+| ![Conference Room on Windows](docs/screenshots/conference_room_windows.jpg) | ![Šibenik Cathedral](docs/screenshots/sibenik.jpg) |
+| **Cornell Box Water** *(Glass/Water Refraction, Mirror & Area Lights)* | **Sports Car** *(Sky Dome, Glossy Paint & Glass Cockpit)* |
+| ![Cornell Box Water](docs/screenshots/cornell_water.jpg) | ![Sports Car](docs/screenshots/sports_car.jpg) |
+
+---
+
 ## Run Locally
 
 ### 1. Prerequisites

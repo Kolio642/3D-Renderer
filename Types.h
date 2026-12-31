@@ -107,9 +107,9 @@ namespace app
 
     struct GPURTTriangle    // Hot intersection data: 48 bytes (16-byte aligned)
     {
-        glm::vec4 v0;
-        glm::vec4 v1;
-        glm::vec4 v2;
+        glm::vec4 v0;       // xyz = vertex 0, w = 1.0 if alpha-cutout or transmissive (else 0.0)
+        glm::vec4 e1;       // xyz = v1 - v0 (precomputed edge 1)
+        glm::vec4 e2;       // xyz = v2 - v0 (precomputed edge 2)
     };
 
     struct GPURTTriangleAttribs // Cold shading data: 80 bytes (16-byte aligned)

@@ -170,9 +170,73 @@ void RenderApp::UpdateRTMaterialBuffer()
 
     rtMaterialBuffer = CreateStorageBuffer(gpuMats.data(), gpuMats.size() * sizeof(app::GPUMaterial), "RT Material");
     rtMaterialsDirty = false;
-    if(rtBuffersUploaded)
+    if (rtBuffersUploaded)
+    {
         UpdateRTEmissiveBuffer();
+        bool nonOpaqueChanged = (rtMaterialNonOpaque.size() != cpuMats.size());
+        if (!nonOpaqueChanged)
+        {
+            for (size_t i = 0; i < cpuMats.size(); i++)
+            {
+                const uint8_t nonOpaque =
+                    ((cpuMats[i].alphaCutout && cpuMats[i].textureLayer >= 0) || cpuMats[i].transmission > 1e-4f) ? 1 : 0;
+                if (nonOpaque != rtMaterialNonOpaque[i])
+                {
+                    nonOpaqueChanged = true;
+                    break;
+                }
+            }
+        }
+        if (nonOpaqueChanged)
+            UploadRTTriangleBuffer();
+    }
     ResetRTAccumulation();
+}
+
+void RenderApp::UploadRTTriangleBuffer()
+{
+    SDL_GPUDevice *gpu = ctx.GetDevice();
+    if (!gpu)
+        return;
+
+    if (rtTriangleBuffer)
+    {
+        SDL_ReleaseGPUBuffer(gpu, rtTriangleBuffer);
+        rtTriangleBuffer = nullptr;
+    }
+
+    const auto &cpuTris = scene.GetTriangles();
+    const auto &cpuMats = scene.GetMaterials();
+    const auto &sortedIndices = bvh.GetSortedIndices();
+
+    rtMaterialNonOpaque.resize(cpuMats.size());
+    for (size_t i = 0; i < cpuMats.size(); i++)
+    {
+        rtMaterialNonOpaque[i] =
+            ((cpuMats[i].alphaCutout && cpuMats[i].textureLayer >= 0) || cpuMats[i].transmission > 1e-4f) ? 1 : 0;
+    }
+
+    const int maxMatIndex = std::max(0, static_cast<int>(cpuMats.size()) - 1);
+    std::vector<app::GPURTTriangle> gpuTris;
+    gpuTris.reserve(std::max<size_t>(sortedIndices.size(), 1));
+    for (uint32_t triIdx : sortedIndices)
+    {
+        const auto &tri = cpuTris[triIdx];
+        const int matIdx = (tri.materialIndex >= 0 && tri.materialIndex <= maxMatIndex) ? tri.materialIndex : 0;
+        const bool nonOpaque = (matIdx < static_cast<int>(rtMaterialNonOpaque.size())) && (rtMaterialNonOpaque[matIdx] != 0);
+
+        app::GPURTTriangle gt{};
+        // Pack non-opaque flag in v0.w so ShadowVisibility's anyHit traversal can early-exit on opaque hits
+        gt.v0 = glm::vec4(tri.v0, nonOpaque ? 1.0f : 0.0f);
+        gt.e1 = glm::vec4(tri.v1 - tri.v0, 0.0f);
+        gt.e2 = glm::vec4(tri.v2 - tri.v0, 0.0f);
+        gpuTris.push_back(gt);
+    }
+
+    if (gpuTris.empty())
+        gpuTris.push_back(app::GPURTTriangle{});
+
+    rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
 }
 
 void RenderApp::UpdateRTEmissiveBuffer()
@@ -217,24 +281,16 @@ void RenderApp::UploadRTResources()
     const auto &cpuTris = scene.GetTriangles();
     const auto &cpuMats = scene.GetMaterials();
 
-    // Split hot intersection positions (48 B) from cold shading attributes (80 B) in BVH order
-    std::vector<app::GPURTTriangle> gpuTris;
+    // Split hot intersection pre-edges (48 B) from cold shading attributes (80 B) in BVH order
     std::vector<app::GPURTTriangleAttribs> gpuAttribs;
     const auto &sortedIndices = bvh.GetSortedIndices();
     const auto &bvhNodes = bvh.GetNodes();
 
-    gpuTris.reserve(std::max<size_t>(sortedIndices.size(), 1));
     gpuAttribs.reserve(std::max<size_t>(sortedIndices.size(), 1));
     const int maxMatIndex = std::max(0, static_cast<int>(cpuMats.size()) - 1);
     for (uint32_t triIdx : sortedIndices)
     {
         const auto &tri = cpuTris[triIdx];
-        app::GPURTTriangle gt{};
-        gt.v0 = glm::vec4(tri.v0, 0.0f);
-        gt.v1 = glm::vec4(tri.v1, 0.0f);
-        gt.v2 = glm::vec4(tri.v2, 0.0f);
-        gpuTris.push_back(gt);
-
         app::GPURTTriangleAttribs ga{};
         ga.n0 = glm::vec4(tri.n0, 0.0f);
         ga.n1 = glm::vec4(tri.n1, 0.0f);
@@ -247,18 +303,15 @@ void RenderApp::UploadRTResources()
         gpuAttribs.push_back(ga);
     }
 
-    if (gpuTris.empty())
-    {
-        gpuTris.push_back(app::GPURTTriangle{});
+    if (gpuAttribs.empty())
         gpuAttribs.push_back(app::GPURTTriangleAttribs{});
-    }
 
     std::vector<app::GPUBVHNode> uploadNodes = bvhNodes;
     if (uploadNodes.empty())
         uploadNodes.push_back(app::GPUBVHNode{});
 
     // Upload all storage buffers
-    rtTriangleBuffer = CreateStorageBuffer(gpuTris.data(), gpuTris.size() * sizeof(app::GPURTTriangle), "RT Triangles");
+    UploadRTTriangleBuffer();
     rtTriAttribsBuffer = CreateStorageBuffer(gpuAttribs.data(), gpuAttribs.size() * sizeof(app::GPURTTriangleAttribs), "RT TriAttribs");
     UpdateRTMaterialBuffer();
     UpdateRTLightBuffer();
@@ -273,8 +326,9 @@ void RenderApp::UploadRTResources()
 
     rtBuffersUploaded = true;
 
+    const size_t triCountGpu = std::max<size_t>(sortedIndices.size(), 1);
     std::cout << "[RT Upload] Tris: " << cpuTris.size()
-              << " (" << (gpuTris.size() * sizeof(app::GPURTTriangle)) << " B + "
+              << " (" << (triCountGpu * sizeof(app::GPURTTriangle)) << " B + "
               << (gpuAttribs.size() * sizeof(app::GPURTTriangleAttribs)) << " B attribs)"
               << " | Mats: " << cpuMats.size()
               << " (" << (std::max<size_t>(cpuMats.size(), 1) * sizeof(app::GPUMaterial)) << " B)"
@@ -323,6 +377,7 @@ void RenderApp::ReleaseRTResources()
     }
 
     rtLightCount = 0;
+    rtMaterialNonOpaque.clear();
     rtBuffersUploaded = false;
     rtLightsDirty = false;
     rtMaterialsDirty = false;

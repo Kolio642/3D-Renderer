@@ -63,6 +63,7 @@ private:
     void UpdateRTLightBuffer();
     void UpdateRTMaterialBuffer();
     void UpdateRTEmissiveBuffer();
+    void UploadRTTriangleBuffer();
 
     // Global light
     app::FragmentUniforms mainLight{};
@@ -108,7 +109,8 @@ private:
     SDL_GPUBuffer* rtBVHBuffer        = nullptr;
     SDL_GPUBuffer* rtEmissiveBuffer   = nullptr;
     uint32_t rtLightCount = 0;
-    uint32_t rtEmissiveCount = 0;  
+    uint32_t rtEmissiveCount = 0;
+    std::vector<uint8_t> rtMaterialNonOpaque;
 
 
       // Ray tracing pipeline, blit, and output texture (under private:)

@@ -336,10 +336,11 @@ app::LoadedMesh MeshLoader::LoadOBJ(SDL_GPUDevice* gpu,
         glm::vec3 tf(m.transmittance[0], m.transmittance[1], m.transmittance[2]);
         float maxTf = std::max({tf.r, tf.g, tf.b});
 
-        // Wavefront illum 6/7 = refractive glass; d < 1 = partial dissolve;
-        // require Kd=0 and Tf<1 on illum 4 because Blender exports opaque walls with illum 4 + Tf=1
+        // Wavefront illum 6/7 = refractive glass; 0 < d < 1 = partial dissolve (ignore d == 0 since
+        // Blender's export of Crytek Sponza sets d=0.0 on opaque illum 2 brick/stone/fabric materials);
+        // require Kd=0 and Tf<1 on illum 4 because Blender exports opaque walls with illum 4 + Tf=1.
         bool hasRefractionIllum = (m.illum == 6 || m.illum == 7);
-        bool hasPartialDissolve = (m.dissolve < 1.0f);
+        bool hasPartialDissolve = (m.dissolve > 1e-4f && m.dissolve < 0.999f);
         bool hasFilteredIllum4 = (m.illum == 4 && maxTf > 0.0f && maxTf < 0.999f && glm::length(kd) < 1e-4f);
 
         if(hasRefractionIllum)

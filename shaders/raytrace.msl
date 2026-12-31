@@ -4,9 +4,9 @@ using namespace metal;
 
 // Must match Types.h byte-for-byte
 struct GPURTTriangle {
-  float4 v0;
-  float4 v1;
-  float4 v2;
+  float4 v0; // xyz = vertex 0, w = 1.0 if alpha-cutout or transmissive (else 0.0)
+  float4 e1; // xyz = v1 - v0
+  float4 e2; // xyz = v2 - v0
 };
 
 struct GPURTTriangleAttribs {
@@ -143,8 +143,8 @@ bool IntersectTriangle(Ray ray, device const GPURTTriangle &tri, float tMax,
   const float T_EPS = 1e-5f;
 
   float3 v0 = tri.v0.xyz;
-  float3 edge1 = tri.v1.xyz - v0;
-  float3 edge2 = tri.v2.xyz - v0;
+  float3 edge1 = tri.e1.xyz;
+  float3 edge2 = tri.e2.xyz;
 
   float3 h = cross(ray.dir, edge2);
   float a = dot(edge1, h);
@@ -219,7 +219,9 @@ HitRecord TraverseBVH(Ray ray, float maxT, bool anyHit, bool countTests,
         if (IntersectTriangle(ray, triangles[triIdx], closest.t, tmp)) {
           closest = tmp;
           closest.triIndex = triIdx;
-          if (anyHit)
+          // In shadow anyHit mode, stop immediately on any opaque hit (v0.w == 0);
+          // if cutout/transmissive (v0.w == 1), keep closest.t tightened and continue checking in front.
+          if (anyHit && triangles[triIdx].v0.w < 0.5f)
             return closest;
         }
       }
@@ -319,8 +321,8 @@ float3 ApplyNormalMap(device const GPURTTriangle &tri,
     return shadingNormal;
   mapN /= mapLen;
 
-  float3 e1 = tri.v1.xyz - tri.v0.xyz;
-  float3 e2 = tri.v2.xyz - tri.v0.xyz;
+  float3 e1 = tri.e1.xyz;
+  float3 e2 = tri.e2.xyz;
   float2 duv1 = attr.uv01.zw - attr.uv01.xy;
   float2 duv2 = attr.uv2 - attr.uv01.xy;
   float det = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -424,10 +426,14 @@ float3 ShadowVisibility(Ray ray, float maxDist,
       return visibility;
 
     uint dummyTests = 0u;
-    HitRecord hit = TraverseBVH(segRay, remainingT, false, false,
+    HitRecord hit = TraverseBVH(segRay, remainingT, true, false,
                                 bvhNodes, triangles, dummyTests);
     if (!hit.hit)
       return visibility;
+
+    // Fast path: opaque blockers already stop anyHit immediately without touching cold attribs/materials
+    if (triangles[hit.triIndex].v0.w < 0.5f)
+      return float3(0.0f);
 
     device const GPURTTriangleAttribs &attr = triAttribs[hit.triIndex];
     device const GPUMaterial &mat = materials[attr.materialIndex];
@@ -553,10 +559,10 @@ float3 ShadeDirect(float3 hitPoint, float3 geomNormal, float3 normal,
     // Uniform random barycentric point on the triangle
     float r1 = sqrt(NextFloat(rngState));
     float r2 = NextFloat(rngState);
-    float3 lightPos = (1.0f - r1) * lt.v0.xyz + (r1 * (1.0f - r2)) * lt.v1.xyz +
-                      (r1 * r2) * lt.v2.xyz;
+    float3 lightPos = lt.v0.xyz + (r1 * (1.0f - r2)) * lt.e1.xyz +
+                      (r1 * r2) * lt.e2.xyz;
 
-    float3 crossArea = cross(lt.v1.xyz - lt.v0.xyz, lt.v2.xyz - lt.v0.xyz);
+    float3 crossArea = cross(lt.e1.xyz, lt.e2.xyz);
     float dblArea = length(crossArea);
     if (dblArea > 1e-8f) {
       float area = 0.5f * dblArea;
@@ -769,8 +775,8 @@ float3 TraceScene(Ray ray, thread uint &rngState, constant RTUniforms &uniforms,
     float4 texel = SampleMaterialTexture(attr, mat, hit.u, hit.v, uniforms,
                                          sceneTextures, texSampler);
 
-    // Compute geometric normal once on the winning hit instead of storing it per triangle
-    float3 crossN = cross(tri.v1.xyz - tri.v0.xyz, tri.v2.xyz - tri.v0.xyz);
+    // Compute geometric normal once on the winning hit using precomputed edges
+    float3 crossN = cross(tri.e1.xyz, tri.e2.xyz);
     float crossLen = length(crossN);
     float3 rawGeomNormal = crossLen > 1e-8f ? (crossN / crossLen) : float3(0.0f, 1.0f, 0.0f);
 
